@@ -36,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +47,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
@@ -217,16 +222,23 @@ private fun LyricLines(
     }
 
     // 显式动画的居中:animateScrollBy 直接吃自定义 AnimationSpec(spring 弹性/缓动都行),
-    // 滚动距离=行心到中线的实时 delta;结束后小步补齐布局中途重排造成的残余偏差。
+    // 滚动距离=行心到中线的实时 delta。
+    // ⚠ 残余补齐必须走短动画:用 dispatchRawDelta 瞬时跳变会在「主动画行程≈0」时裸露
+    // —— 单行歌词行高小,松手时行心几乎贴中线,spring 一瞬间结束,那几像素的原始
+    // 跳变就是肉眼可见的「顿一下」(多行行高行程大,同样误差比例上不可见,用户实测点名)。
     suspend fun animateCenter(index: Int, spec: AnimationSpec<Float>) {
         reveal(index)
+        // 量 delta 前等一帧:松手时惯性刚停,layoutInfo 可能还是滚停前一帧的过时值,
+        // 按它起动画会把偏差留在结尾(补齐循环又要兜更大的底,顿感放大)
+        withFrameNanos { }
         val d = centerDelta(index) ?: return
         listState.animateScrollBy(d, spec)
+        // 补齐:布局中途重排(时长刷新等)留下的残余,短 tween 收尾(不瞬时跳)
         var guard = 0
-        while (guard++ < 30) {
+        while (guard++ < 8) {
             val rest = centerDelta(index) ?: break
             if (abs(rest) <= 0.5f) break
-            listState.dispatchRawDelta(rest)
+            listState.animateScrollBy(rest, tween(90))
         }
     }
 
@@ -270,8 +282,11 @@ private fun LyricLines(
         }
     }
 
-    // 松手落选中态(惯性滚停后调用)。选中行=播放行 → 弹性回弹对齐;否则平滑吸附居中、保留用户选择。
-    suspend fun settle() {
+    // 松手落选中态:立刻切态(背景贴住惯性滑动中的行一起淡入,网易云同款观感),
+    // 不等惯性滚停 —— 旧实现那段等待期里定位线已淡出、背景还没出现,300~500ms 空窗
+    // 就是松手后「顿一下」的主体。惯性自然停止后再做一次居中校正(选中行=播放行
+    // 用弹性回弹,否则平滑吸附),并启动 5s 无操作计时。
+    fun settleFromDrag() {
         if (mode != LyricMode.DRAGGING) return // 已被行点击等路径接管,别二次落态
         val idx = selectedLine
         if (idx !in lines.indices) {
@@ -279,8 +294,15 @@ private fun LyricLines(
             return
         }
         mode = LyricMode.SELECTED
-        centerOn(idx, if (idx == playingIndex) settleSpec else settleTween)
-        startRestoreTimer()
+        dragEndJob?.cancel()
+        dragEndJob = scope.launch {
+            // 惯性滑动期间持续校正选中行:框要贴住还在滑的行(与拖拽态同一跟踪逻辑)
+            snapshotFlow { listState.isScrollInProgress }.first { !it }
+            withFrameNanos { }
+            val target = selectedLine.takeIf { it in lines.indices } ?: idx
+            centerOn(target, if (target == playingIndex) settleSpec else settleTween)
+            startRestoreTimer()
+        }
     }
 
     fun onRowTap(index: Int) {
@@ -298,7 +320,7 @@ private fun LyricLines(
         }
     }
 
-    // 拖拽手势:拖起进 DRAGGING;松手后惯性滚动可能还在跑,等完全滚停再落选中态。
+    // 拖拽手势:拖起进 DRAGGING;松手立即落选中态(不等惯性)。
     LaunchedEffect(dragSource) {
         dragSource.interactions.collect { interaction ->
             when (interaction) {
@@ -310,11 +332,7 @@ private fun LyricLines(
                 }
                 is DragInteraction.Stop, is DragInteraction.Cancel -> {
                     if (mode != LyricMode.DRAGGING) return@collect
-                    dragEndJob?.cancel()
-                    dragEndJob = scope.launch {
-                        snapshotFlow { listState.isScrollInProgress }.first { !it }
-                        settle()
-                    }
+                    settleFromDrag()
                 }
                 else -> {}
             }
@@ -435,12 +453,30 @@ private fun LyricLines(
                                 alpha = 0.28f
                             }
                         }
-                        // 选中背景胶囊几乎全宽(屏缘只留 4dp);内层 8dp ——
-                        // 时间戳更贴左、播放键更贴右(用户点名),文字块自身 56dp 让位保证不重叠
-                        .padding(horizontal = 4.dp)
-                        .clip(RoundedCornerShape(26.dp))
-                        .background(brightColor.copy(alpha = 0.12f * rowBgAlpha))
-                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                        // 选中背景胶囊:几乎全宽(屏缘只留 4dp)、薄胶囊(上下外扩 3dp)、22dp 圆角。
+                        // ⚠ 背景不用 .background():恒定参与布局会把行高撑大(用户观感「行变高」),
+                        // 改 drawBehind 纯绘制层。⚠ drawBehind 必须在所有 horizontal padding 之前:
+                        // 挂在 padding 后面坐标系已缩进,左右各再缩 4/8dp 会画出不对称短胶囊
+                        // (右端明显短一截,用户截图点名「宽度不生效」)
+                        .drawBehind {
+                            if (rowBgAlpha > 0f) {
+                                drawRoundRect(
+                                    color = brightColor.copy(alpha = 0.12f * rowBgAlpha),
+                                    cornerRadius = CornerRadius(22.dp.toPx()),
+                                    topLeft = Offset(x = 4.dp.toPx(), y = -3.dp.toPx()),
+                                    size = Size(
+                                        width = size.width - 8.dp.toPx(),
+                                        height = size.height + 6.dp.toPx(),
+                                    ),
+                                )
+                            }
+                        }
+                        // 行间纵向间距:每行恒定 8dp(与选中背景完全解耦 ——
+                        // 上一版删掉恒定纵向 padding 后行距归零,整页歌词挤成半屏,用户截图点名)
+                        .padding(vertical = 8.dp)
+                        // 行内控件距屏缘 12dp:与拖拽定位线(12dp)同一缩进 ——
+                        // 两个态切换时时间戳/播放键纹丝不动(用户点名统一)
+                        .padding(horizontal = 12.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     // 点击仍落在文字块上。⚠ 文字宽度三态恒定(常驻 56dp 两侧让位=时间戳/播放键
