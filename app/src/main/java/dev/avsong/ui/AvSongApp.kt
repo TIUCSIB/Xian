@@ -168,11 +168,6 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
         if (result == SnackbarResult.ActionPerformed) viewModel.retryPlayback()
     }
 
-    // 播放面板打开时拦截系统返回:收回面板而不是退出应用
-    BackHandler(enabled = showPlayerSheet) {
-        showPlayerSheet = false
-    }
-
     // 下载/队列插入反馈:主题化应用内提示条(系统 Toast 带机器人图标且配色固定,与主题脱节,用户点名换掉)。
     // 多路消息共用一个 Host,同时到达时显示最新的那条(消费即置空,StateFlow 末值天然是"最新")。
     val appContext = LocalContext.current.applicationContext
@@ -733,6 +728,12 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
         ) {
             // 播放面板固定深色:媒体面惯例(封面/视频下都是黑纱)。浅色主题下奶白卡片 +
             // 深橄榄主色(高亮歌词/播放键)叠在灰底上又脏又低对比(用户反馈),这里整体换深色方案
+            // 返回键收面板:BackHandler 在面板组合时才注册(后注册者优先),
+            // 天然晚于 NavHost 的路由回调——放外层固定位置时,搜索/歌单页 navigate 后
+            // 其路由回调反而更新,返回键被吃掉弹走底下页面(用户报的体验问题)
+            BackHandler {
+                showPlayerSheet = false
+            }
             dev.avsong.ui.theme.AvSongTheme(
                 dark = true,
                 seed = themeState.seed,
