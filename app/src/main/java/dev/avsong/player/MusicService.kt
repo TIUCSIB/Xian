@@ -2,11 +2,15 @@ package dev.avsong.player
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -14,12 +18,15 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
+import dev.avsong.ui.settings.SettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -29,8 +36,11 @@ import kotlinx.coroutines.withContext
  * 额外职责:播放现场持久化(队列 bvid + 进度 + 模式),进程重启后恢复。
  *
  * 交叉淡入淡出:Media3 1.11.1 没有可用的 crossfade API(全量扫过 aar 确认),
- * 这里手写——曲末 [FADE_OUT_MS] 起音量渐弱,自动切到下一首后 [FADE_IN_MS] 渐强;
+ * 这里手写——曲末按设置时长(0=关闭)起音量渐弱,自动切到下一首后 [FADE_IN_MS] 渐强;
  * 手动切歌/暂停/拖动进度一律立刻回满音量,不做淡入淡出(用户主动操作要即时反馈)。
+ *
+ * 错误自愈:稿件删除/地区限制/取流失败时自动跳下一首(B 站队列里坏歌很常见);
+ * 断网则原地等待网络恢复后重试,不把整条队列跳空。
  */
 class MusicService : MediaSessionService() {
 
@@ -44,6 +54,11 @@ class MusicService : MediaSessionService() {
     private var fadeJob: Job? = null
     private var fadeInJob: Job? = null
     private var crossfadeFrom: MediaItem? = null
+
+    // 播放错误自愈:连续失败计数(READY 后清零)+ 延迟跳过任务 + 网络回调
+    private var errorSkipJob: Job? = null
+    private var consecutiveSkips = 0
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     // 节流:两次保存至少间隔 3s,避免频繁写盘
     private var lastSaveElapsed = 0L
@@ -89,6 +104,7 @@ class MusicService : MediaSessionService() {
                             .setAvailableSessionCommands(
                                 result.availableSessionCommands.buildUpon()
                                     .add(SessionCommand(COMMAND_TOGGLE_VIDEO, android.os.Bundle.EMPTY))
+                                    .add(SessionCommand(COMMAND_RELOAD_CURRENT, android.os.Bundle.EMPTY))
                                     .build(),
                             )
                             .build()
@@ -109,6 +125,16 @@ class MusicService : MediaSessionService() {
                                 ),
                             )
                         }
+                        if (command.customAction == COMMAND_RELOAD_CURRENT) {
+                            // 音质设置变更后重新打开当前源(移除+插回换新 resolver,保留进度/MV 态)
+                            val reloaded = reloadCurrentItem()
+                            return com.google.common.util.concurrent.Futures.immediateFuture(
+                                SessionResult(
+                                    SessionResult.RESULT_SUCCESS,
+                                    android.os.Bundle(1).apply { putBoolean(EXTRA_RELOADED, reloaded) },
+                                ),
+                            )
+                        }
                         return super.onCustomCommand(session, controller, command, args)
                     }
                 },
@@ -120,6 +146,9 @@ class MusicService : MediaSessionService() {
 
         exoPlayer.addListener(persistenceListener)
         exoPlayer.addListener(crossfadeListener)
+        exoPlayer.addListener(errorListener)
+        registerNetworkRetry()
+        observeCrossfadeSetting()
         scope.launch { restore(exoPlayer) }
     }
 
@@ -138,6 +167,12 @@ class MusicService : MediaSessionService() {
         player?.let { saveSnapshot(it) } // 退出前落盘一次
         player?.removeListener(persistenceListener)
         player?.removeListener(crossfadeListener)
+        player?.removeListener(errorListener)
+        errorSkipJob?.cancel()
+        networkCallback?.let { cb ->
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
         fadeJob?.cancel()
         mediaSession?.run {
             release()
@@ -216,15 +251,27 @@ class MusicService : MediaSessionService() {
             if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                 // 手动切歌/跳播:静默保住满音量(上一首可能刚被渐弱过)
                 p.volume = 1f
+                crossfadeFrom = null
                 startCrossfadeMonitor()
                 return
             }
             // 单曲循环时同一首回到开头,不算切歌(否则会越播越轻)
             if (mediaItem != null && mediaItem == crossfadeFrom) {
                 p.volume = 1f
+                crossfadeFrom = null
                 startCrossfadeMonitor()
                 return
             }
+            // 只有「曲末确实渐弱过」才做渐强:否则(时长未知/用户中途起播/功能关闭)
+            // 把音量置 0 会让新曲开头静音,像是坏了
+            val fadeOutMs = SettingsStore.state.value.crossfadeMs
+            if (fadeOutMs <= 0 || crossfadeFrom == null) {
+                p.volume = 1f
+                crossfadeFrom = null
+                startCrossfadeMonitor()
+                return
+            }
+            crossfadeFrom = null
             // 自动切歌:新曲从静音渐强上来(曲末渐弱已把音量压到 0)
             p.volume = 0f
             fadeInJob?.cancel()
@@ -244,13 +291,19 @@ class MusicService : MediaSessionService() {
         fadeJob?.cancel()
         val p = player ?: return
         if (p.mediaItemCount == 0) return
+        // 0=关闭:不仅要停渐弱,还要把可能已被压低的音量拉回来
+        val fadeOutMs = SettingsStore.state.value.crossfadeMs.toLong()
+        if (fadeOutMs <= 0) {
+            if (p.volume < 1f) p.volume = 1f
+            return
+        }
         fadeJob = fadeScope.launch {
             while (isActive) {
                 val pl = player ?: return@launch
                 val dur = pl.duration
                 if (pl.isPlaying && dur != C.TIME_UNSET && dur > 0) {
                     val remain = dur - pl.currentPosition
-                    if (remain in 1..FADE_OUT_MS) {
+                    if (remain in 1..fadeOutMs) {
                         crossfadeFrom = pl.currentMediaItem
                         val ok = fadeOut(pl, remain)
                         if (ok) return@launch
@@ -278,10 +331,114 @@ class MusicService : MediaSessionService() {
         // 队列到头没有下一首:别把音量留在 0,否则下一轮起播是哑的
         if (!player.hasNextMediaItem()) {
             player.volume = 1f
+            crossfadeFrom = null
             return false
         }
         player.volume = 0f
         return true
+    }
+
+    // ---------- 错误自愈 ----------
+    //
+    // 队列里偶发坏稿(稿件删除/地区限制/取流失败)不该让整条播放停住:
+    // 非网络原因 → 延迟 1.2s 自动跳下一首(给 UI 留出提示时间);
+    // 网络断开 → 不跳,原地等网络恢复后重试当前曲,避免把整队跳空。
+
+    private val errorListener = object : Player.Listener {
+        override fun onPlayerError(error: PlaybackException) {
+            val p = player ?: return
+            val item = p.currentMediaItem
+            val uri = item?.localConfiguration?.uri
+            val isLocal = uri?.scheme.equals("file", ignoreCase = true)
+            val title = item?.mediaMetadata?.title?.toString().orEmpty().ifBlank { "当前曲目" }
+
+            // 断网:网络恢复回调会 prepare 重试,这里只提示,不动队列
+            if (!isLocal && !hasNetwork()) {
+                PlaybackNotices.emit("网络未连接,恢复后自动继续")
+                return
+            }
+            if (p.mediaItemCount <= 1 || !p.hasNextMediaItem()) {
+                // 没有下一首可跳:保留 UI 的「重试」Snackbar 负责反馈,这里不重复提示
+                return
+            }
+            if (consecutiveSkips >= MAX_CONSECUTIVE_SKIPS) {
+                PlaybackNotices.emit("连续 $MAX_CONSECUTIVE_SKIPS 首播放失败,已停止")
+                return
+            }
+            errorSkipJob?.cancel()
+            errorSkipJob = fadeScope.launch {
+                delay(AUTO_SKIP_DELAY_MS)
+                val pl = player ?: return@launch
+                // 等待期间用户已重试/切歌/暂停:不再自动跳
+                if (pl.playerError == null || !pl.playWhenReady) return@launch
+                if (pl.mediaItemCount <= 1 || !pl.hasNextMediaItem()) return@launch
+                consecutiveSkips++
+                PlaybackNotices.emit("「$title」播放失败,已自动跳过")
+                skipToNextForError(pl)
+            }
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            // 真正播起来了才清零,避免「每首都在 prepare 阶段失败」被无限跳过
+            if (playbackState == Player.STATE_READY) consecutiveSkips = 0
+        }
+    }
+
+    /**
+     * 跳到下一首并续播。REPEAT_MODE_ONE 下 seekToNextMediaItem 会回到当前项,
+     * 临时切成 ALL 再还原(只影响这次跳转,不改变用户设置)。
+     */
+    private fun skipToNextForError(p: ExoPlayer) {
+        val oldRepeat = p.repeatMode
+        if (oldRepeat == Player.REPEAT_MODE_ONE) p.repeatMode = Player.REPEAT_MODE_ALL
+        val shouldPlay = p.playWhenReady
+        p.seekToNextMediaItem()
+        if (oldRepeat == Player.REPEAT_MODE_ONE) p.repeatMode = Player.REPEAT_MODE_ONE
+        if (shouldPlay) p.play()
+    }
+
+    private fun registerNetworkRetry() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                fadeScope.launch { retryIfNetworkErrorCleared() }
+            }
+        }
+        runCatching { cm.registerDefaultNetworkCallback(callback) }
+            .onSuccess { networkCallback = callback }
+    }
+
+    /** 网络恢复:只有「当前仍处于错误态且本来要播」才重试,用户主动暂停的不打扰。 */
+    private fun retryIfNetworkErrorCleared() {
+        val p = player ?: return
+        if (p.playerError == null || !p.playWhenReady) return
+        p.prepare()
+        p.play()
+        PlaybackNotices.emit("网络已恢复,继续播放")
+    }
+
+    private fun hasNetwork(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return true
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /** 交叉淡入淡出设置变化:关闭时立刻停渐弱并回满音量;重新开启时重启监视。 */
+    private fun observeCrossfadeSetting() {
+        scope.launch {
+            SettingsStore.state.map { it.crossfadeMs }.distinctUntilChanged().collect { ms ->
+                withContext(Dispatchers.Main) {
+                    if (ms <= 0) {
+                        fadeJob?.cancel()
+                        fadeInJob?.cancel()
+                        player?.volume = 1f
+                        crossfadeFrom = null
+                    } else {
+                        startCrossfadeMonitor()
+                    }
+                }
+            }
+        }
     }
 
     // ---------- 保存 ----------
@@ -394,15 +551,53 @@ class MusicService : MediaSessionService() {
         return toVideo
     }
 
+    /**
+     * 音质设置变更后重载当前曲:同样的「移除+原位插回」,让新的 resolver 按新音质重新取链。
+     * exoPlayer 已缓存的 media source 不会因为设置变化重新请求,只能换一个源实例。
+     * 离线 file:// 曲不需要重载(本地文件没有音质可选),返回 false。
+     */
+    private fun reloadCurrentItem(): Boolean {
+        val p = player ?: return false
+        val cur = p.currentMediaItem ?: return false
+        val curUri = cur.localConfiguration?.uri ?: return false
+        val scheme = curUri.scheme?.lowercase()
+        if (scheme != "bili" && scheme != BiliDataSources.MV_SCHEME) return false
+        val bvid = curUri.host ?: cur.mediaId ?: return false
+        // MV 态按 metadata 标记判断(见 toggleVideoSource 注释;uri 恒为 bili://)
+        val isVideo = cur.mediaMetadata.extras?.getBoolean(EXTRA_IS_VIDEO) == true ||
+            BiliDataSources.MV_SCHEME.equals(curUri.scheme ?: "", ignoreCase = true)
+        val resumeMs = p.currentPosition.coerceAtLeast(0)
+        val wasPlaying = p.isPlaying
+
+        val newItem = cur.buildUpon()
+            .setUri(if (isVideo) "${BiliDataSources.MV_SCHEME}://$bvid" else "bili://$bvid")
+            .build()
+
+        val oldIndex = p.currentMediaItemIndex
+        p.pause()
+        p.removeMediaItem(oldIndex)
+        p.addMediaItem(oldIndex, newItem)
+        val newIndex = (0 until p.mediaItemCount).firstOrNull { p.getMediaItemAt(it).mediaId == bvid } ?: -1
+        if (newIndex >= 0) p.seekTo(newIndex, resumeMs)
+        if (wasPlaying) p.play()
+        return true
+    }
+
     companion object {
-        /** 曲末渐弱窗口(与下一首渐强一起构成 6s 级的交叉过渡)。 */
-        private const val FADE_OUT_MS = 6_000L
-        /** 自动切歌后新曲的渐强时长。 */
+        /** 自动切歌后新曲的渐强时长(淡出时长由设置 crossfadeMs 决定)。 */
         private const val FADE_IN_MS = 2_500L
+        /** 播放错误后延迟多久自动跳下一首(留出提示条展示时间)。 */
+        private const val AUTO_SKIP_DELAY_MS = 1_200L
+        /** 连续跳过上限:防止队列里整批坏稿被一口气跳空。 */
+        private const val MAX_CONSECUTIVE_SKIPS = 3
         /** 自定义命令:MV 画面开/关(controller 发起,service 执行 replaceMediaItem)。 */
         const val COMMAND_TOGGLE_VIDEO = "avsong.TOGGLE_VIDEO"
+        /** 自定义命令:重新取流当前曲(音质设置变更后调用)。 */
+        const val COMMAND_RELOAD_CURRENT = "avsong.RELOAD_CURRENT"
         /** toggle 结果 bundle key:切换后当前曲是否 MV 态。 */
         const val EXTRA_IS_VIDEO = "is_video"
+        /** reload 结果 bundle key:是否真的重载了(离线/无当前曲时为 false)。 */
+        const val EXTRA_RELOADED = "reloaded"
     }
 }
 

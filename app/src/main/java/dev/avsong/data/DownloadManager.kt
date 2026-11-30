@@ -249,18 +249,50 @@ class DownloadManager(context: Context) {
             part.copyTo(file, overwrite = true)
             part.delete()
         }
+        // 封面顺手落盘:断网时已下载页仍能显示封面(远程 URL 只靠 Coil 缓存,会被淘汰)
+        val cover = downloadCover(task.bvid, task.coverUrl) ?: task.coverUrl
         store.add(
             DownloadedTrack(
                 bvid = task.bvid,
                 title = task.title,
                 artist = task.artist,
-                coverUrl = task.coverUrl,
+                coverUrl = cover,
                 fileName = file.name,
                 durationSec = task.durationSec,
                 sizeBytes = file.length(),
                 downloadedAt = System.currentTimeMillis(),
             ),
         )
+    }
+
+    /**
+     * 把封面下载到 files/covers/<bvid>.jpg,返回本地 file:// URI;失败/无封面返回 null。
+     * 这是离线可用性的关键:Coil 磁盘缓存是 LRU,下载页放久了封面就会被淘汰成灰块。
+     * 大小上限 4MB,防个别异常 URL 拖垮下载队列。
+     */
+    private fun downloadCover(bvid: String, url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        if (url.startsWith("file://") || url.startsWith("/")) return url
+        val dir = File(appContext.filesDir, "covers").apply { mkdirs() }
+        val file = File(dir, "$bvid.jpg")
+        if (file.exists() && file.length() > 0) {
+            return android.net.Uri.fromFile(file).toString()
+        }
+        return runCatching {
+            val request = okhttp3.Request.Builder().url(url).get().build()
+            BiliHttp.client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val body = resp.body ?: return@runCatching null
+                if (body.contentLength() > 4L * 1024 * 1024) return@runCatching null
+                file.outputStream().use { out -> body.byteStream().copyTo(out) }
+            }
+            if (file.length() <= 0) {
+                file.delete()
+                null
+            } else {
+                android.net.Uri.fromFile(file).toString()
+            }
+        }.getOrNull()
     }
 
     private fun update(bvid: String, transform: (Task) -> Task) {

@@ -13,8 +13,8 @@ android {
         applicationId = "dev.avsong"
         minSdk = 26
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.2.9"
+        versionCode = 12
+        versionName = "0.3.0"
         // 版本信息注入 BuildConfig(「关于」页展示/检查更新比对用,一处改两处生效)
         buildConfigField("String", "VERSION_NAME", "\"${versionName}\"")
         buildConfigField("String", "PROJECT_URL", "\"https://github.com/TIUCSIB/Xian\"")
@@ -23,8 +23,9 @@ android {
 
     buildTypes {
         release {
-            // 本地验证阶段先复用 debug 签名(正式发布签名待定);R8 验证通过后再评估开 minify
-            isMinifyEnabled = false
+            // 本地验证阶段先复用 debug 签名(正式发布签名待定);R8 已开,发布前需再做真机回归
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.getByName("debug")
         }
@@ -76,4 +77,6 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)
     implementation(libs.zxing.core)
+
+    testImplementation(libs.junit)
 }

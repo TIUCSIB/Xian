@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material3.AlertDialog
@@ -69,6 +70,8 @@ fun PlaybackSettingsScreen(
     onHistoryChange: (Int) -> Unit,
     playbackSpeed: Float,
     onSpeedChange: (Float) -> Unit,
+    crossfadeMs: Int,
+    onCrossfadeChange: (Int) -> Unit,
     sleepMinutesLeft: Int?,
     onSetSleepTimer: (Int) -> Unit,
     hotReplyMode: Int,
@@ -168,6 +171,24 @@ fun PlaybackSettingsScreen(
                             selected = sp == playbackSpeed,
                             onClick = {
                                 onSpeedChange(sp)
+                                expandedKey = null
+                            },
+                        )
+                    }
+                }
+                SettingsExpandableItem(
+                    icon = Icons.Rounded.MusicNote,
+                    title = "交叉淡入淡出",
+                    value = if (crossfadeMs <= 0) "关闭" else "${crossfadeMs / 1000} 秒",
+                    expanded = expandedKey == "crossfade",
+                    onToggle = { expandedKey = if (expandedKey == "crossfade") null else "crossfade" },
+                ) {
+                    listOf(0, 3_000, 6_000, 9_000).forEach { ms ->
+                        SettingsOptionRow(
+                            label = if (ms == 0) "关闭" else "${ms / 1000} 秒",
+                            selected = ms == crossfadeMs,
+                            onClick = {
+                                onCrossfadeChange(ms)
                                 expandedKey = null
                             },
                         )

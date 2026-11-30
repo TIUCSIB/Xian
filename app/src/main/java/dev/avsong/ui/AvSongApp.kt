@@ -157,9 +157,12 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
     val danmakuSettings by app.settingsStore.state.collectAsState()
     val speedSettings by app.settingsStore.state.collectAsState()
 
-    // 播放错误 → Snackbar(带重试动作)
-    LaunchedEffect(state.player.error) {
+    // 播放错误 → Snackbar(带重试动作)。
+    // 还有下一首时 service 会自愈(自动跳过/等网络恢复),由 PlaybackNotices 提示,
+    // 这里不再弹「重试」免得抢戏;只有队尾/单曲失败才需要用户手动重试。
+    LaunchedEffect(state.player.error, state.player.hasNext) {
         val err = state.player.error ?: return@LaunchedEffect
+        if (state.player.hasNext) return@LaunchedEffect
         val result = snackbarHostState.showSnackbar(
             message = "播放失败:$err",
             actionLabel = "重试",
@@ -586,13 +589,19 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                     // 播放设置子页:五项播放偏好收纳处(「我的」页只留入口行,2026-10-15)
                     dev.avsong.ui.settings.PlaybackSettingsScreen(
                         quality = speedSettings.let { app.settingsStore.state.value.quality },
-                        onQualityChange = { app.settingsStore.setQuality(it) },
+                        onQualityChange = { q ->
+                            app.settingsStore.setQuality(q)
+                            // 当前曲立刻按新档位换源重载(离线曲由 service 静默跳过)
+                            viewModel.reloadCurrentForQuality()
+                        },
                         historyLimit = app.settingsStore.state.value.historyLimit,
                         onHistoryChange = { app.settingsStore.setHistoryLimit(it) },
                         playbackSpeed = speedSettings.playbackSpeed,
                         onSpeedChange = { speed ->
                             app.settingsStore.setPlaybackSpeed(speed) { viewModel.setPlaybackSpeed(it) }
                         },
+                        crossfadeMs = speedSettings.crossfadeMs,
+                        onCrossfadeChange = { app.settingsStore.setCrossfadeMs(it) },
                         sleepMinutesLeft = sleepMinutesLeft,
                         onSetSleepTimer = viewModel::setSleepTimer,
                         hotReplyMode = if (danmakuSettings.danmakuEnabled) danmakuSettings.danmakuMode else -1,
@@ -749,6 +758,7 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                     onCycleMode = viewModel::cyclePlayMode,
                     onNext = viewModel::next,
                     onPrevious = viewModel::previous,
+                    onPreviousItem = viewModel::previousItem,
                     onSeek = viewModel::seekTo,
                     danmakuEnabled = app.settingsStore.state.value.danmakuEnabled,
                     danmakuMode = danmakuSettings.danmakuMode,

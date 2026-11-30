@@ -68,6 +68,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.material3.LocalContentColor
@@ -135,6 +136,8 @@ fun PlayerScreen(
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
+    /** 封面右滑:始终切上一首(按钮语义在 >3s 时是回开头,见 PlayerController.skipToPreviousItem)。 */
+    onPreviousItem: () -> Unit = onPrevious,
     onSeek: (Long) -> Unit,
     onCycleMode: () -> Unit,
     /** 收藏弹窗的本地歌单区(2026-10-15 加):null=不渲染该区。 */
@@ -396,7 +399,37 @@ fun PlayerScreen(
         )
         // 歌词态+MV 态:视频条不渲染,但没有封面垫底,直接深纱(歌词态 0.78 是实测的可读值)
         if (!mvActive) {
-            Box(Modifier.fillMaxSize()) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    // 封面区手势:下滑收起面板、左右滑切歌(卡片/歌词控件会先吃掉自己的事件,
+                    // 这里只接空白封面区域的拖动,不与进度条/歌词滚动抢手势)
+                    .pointerInput(state.currentMediaId) {
+                        if (state.currentMediaId == null) return@pointerInput
+                        var dx = 0f
+                        var dy = 0f
+                        detectDragGestures(
+                            onDragStart = {
+                                dx = 0f
+                                dy = 0f
+                            },
+                            onDragEnd = {
+                                val minX = 72.dp.toPx()
+                                val minY = 120.dp.toPx()
+                                if (abs(dx) > abs(dy) && abs(dx) > minX) {
+                                    if (dx < 0) onNext() else onPreviousItem()
+                                } else if (dy > minY && dy > abs(dx)) {
+                                    onCollapse()
+                                }
+                            },
+                            onDrag = { change, amount ->
+                                change.consume()
+                                dx += amount.x
+                                dy += amount.y
+                            },
+                        )
+                    },
+            ) {
                 if (target != null && lastLoaded != null && lastLoaded != target) {
                     AsyncImage(
                         model = lastLoaded,

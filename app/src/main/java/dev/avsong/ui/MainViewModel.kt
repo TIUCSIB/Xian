@@ -15,6 +15,7 @@ import dev.avsong.domain.SongRepository
 import dev.avsong.data.BiliSongRepository
 import dev.avsong.player.PlayerController
 import dev.avsong.player.PlayerState
+import dev.avsong.player.PlaybackNotices
 import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -626,7 +627,11 @@ class MainViewModel(
             val track = downloaded[t.bvid]
             val file = track?.let { downloadedStore.fileOf(it) }?.takeIf { it.exists() }
             if (file != null) {
-                t.toSong().copy(audioUrl = android.net.Uri.fromFile(file).toString())
+                t.toSong().copy(
+                    audioUrl = android.net.Uri.fromFile(file).toString(),
+                    // 已下载曲用本地封面,断网也能显示
+                    coverUrl = track?.let { downloadedStore.coverFor(it) } ?: t.coverUrl,
+                )
             } else {
                 t.toSong()
             }
@@ -786,6 +791,9 @@ class MainViewModel(
 
     fun next() = playerController.skipToNext()
     fun previous() = playerController.skipToPrevious()
+
+    /** 播放页右滑:直接上一首(不按「超过 3s 先回开头」的按钮语义)。 */
+    fun previousItem() = playerController.skipToPreviousItem()
     fun seekTo(ms: Long) = playerController.seekTo(ms)
     fun retryPlayback() = playerController.retry()
     fun playAt(index: Int) = playerController.playAt(index)
@@ -860,6 +868,22 @@ class MainViewModel(
     val queueNotice: StateFlow<String?> = _queueNotice.asStateFlow()
     fun consumeQueueNotice() {
         _queueNotice.value = null
+    }
+
+    // service 侧的自愈提示(自动跳过/网络等待)并入同一提示通道
+    init {
+        viewModelScope.launch {
+            PlaybackNotices.messages.collect { _queueNotice.value = it }
+        }
+    }
+
+    /** 音质设置变更后重载当前曲,让新档位立刻生效(离线曲不重载,静默跳过)。 */
+    fun reloadCurrentForQuality() {
+        // 没在放歌时别为了 no-op 去 bind 服务(MediaController 首次连接会冷启动 MusicService)
+        if (_state.value.player.currentMediaId == null) return
+        playerController.reloadCurrentItem { reloaded ->
+            if (reloaded) _queueNotice.value = "音质已切换,正在重新加载"
+        }
     }
 
     /** 任意操作结果的通用出口(收藏弹窗等无 VM 流的调用方 push,全局提示条消费)。 */

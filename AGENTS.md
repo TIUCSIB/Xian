@@ -9,6 +9,8 @@
 ```bash
 ./gradlew.bat assembleDebug          # 构建 APK → app/build/outputs/apk/debug/app-debug.apk
 ./gradlew.bat installDebug           # 构建并安装到当前唯一设备
+./gradlew.bat testDebugUnitTest      # JVM 单测(纯逻辑:选流/LRC/格式化/直达解析/WBI)
+./gradlew.bat assembleRelease        # R8 release(debug 签名)→ app/build/outputs/apk/release
 ```
 
 - 多设备时先 `adb devices`,用 `-s <serial>` 或设置 `ANDROID_SERIAL` 指定目标。
@@ -107,6 +109,11 @@ app/src/main/java/dev/avsong/
 20. **MergingMediaSource(音视频合并)两路数据源几乎同时打开**:resolver 的错误重试计数若按 bvid 单值记,第二路会被误判成「错误重试」直接落到备用 CDN——`BiliDataSources` 的计数 key 必须带音/视频 lane。
 21. **MV 态不能用 item uri 判断**:`biliMediaSourceFactory` 对 MV 曲返回 `MergingMediaSource`,其 `getMediaItem()` 取第一个子源(音频轨)的 item —— 播放列表里 MV 曲的 uri 恒为 `bili://`(实测)。事实源只能是 `MediaMetadata.extras` 的 `is_video`(toggle 时写、`PlayerState.isVideo` 跨 binder 回读):按 uri.scheme 判断会「只能开、关不掉」(用户报的点了不切换);恢复现场也要按快照 uri 还原这个标记。UI 的 MV 开关一律用 `state.isVideo`,别本地 remember(service 的移除+插回会让 mediaId 瞬时变化重置本地态)。
 22. **会员态字段名两处不一致**:nav 顶层的 `data.vipStatus` 是权威值,嵌套 `data.vip` 对象里却叫 `status`(不是 `vipStatus`)。只查 `vip.vipStatus` 会让大会员恒被判成普通用户(UI 显示「正式会员」/「普通用户(音质上限 192K)」,2026-11-16 用户实测)。取流侧:大会员 + 目标无损优先走 wbi 签名 playurl(nav `wbi_img` 密钥缓存 12h),失败回退旧端点。
+23. **切音质不能只 `prepare()`**:ExoPlayer 已缓存的 MediaSource 不会按新设置重新取链。必须 service 侧 remove+add 当前项(命令 `avsong.RELOAD_CURRENT`,复用 MV 切换的 remove+add 逻辑),保留进度与 `is_video` 标记;离线 `file://` 直接跳过。新增音质/码率类设置的入口都要调 `viewModel.reloadCurrentForQuality()`。
+24. **错误自愈分工**:Service 有下一首时自愈——非网络错误延迟 1.2s 自动跳(连续 3 首失败停)、断网原地等网络恢复后 `prepare+play`;UI 只在 `!PlayerState.hasNext` 时弹「重试」Snackbar。⚠ 断网绝不能跳下一首,否则整队会被跳空;网络恢复回调要判 `playWhenReady`,别把用户主动暂停变成自动播放。
+25. **队列快照缓存**:`PlayerController.playerState()` 的 queue 只在 `EVENT_TIMELINE_CHANGED`/`EVENT_SHUFFLE_MODE_ENABLED_CHANGED` 时重建(978 首队列每次事件全量跨 binder 读太贵)。新增队列增删/移动入口必须确认会触发 timeline 事件,否则队列抽屉不刷新。
+26. **自定义 session 命令要注册两处**:`onConnect` 的 AvailableSessionCommands + `onCustomCommand` 分支缺一不可;漏注册时 `sendCustomCommand` 静默失败,表现为「点了没反应」。现有:`TOGGLE_VIDEO`、`RELOAD_CURRENT`。
+27. **读下载曲封面用 `DownloadedStore.coverFor(track)`**:下载完成会把封面落盘到 `files/covers/<bvid>.jpg` 并优先返回本地 URI;直接读 `track.coverUrl` 的旧记录是远程 URL,断网/Coil 缓存淘汰后就是灰块。删除下载时要连本地封面一起删。
 
 ## 代码约定
 
@@ -143,7 +150,7 @@ app/src/main/java/dev/avsong/
 
 - 色板+色相轮盘走 ModalBottomSheet,**不自动关**(逐色预览);轮盘拖动 `previewHue` 只改内存、松手 `persistHue` 落盘(每帧写盘太重)。
 - 设置卡在「我的」页,展开后进 `PlaybackSettingsScreen`(音质/历史上限/倍速/睡眠/热评/下载并发);选项用 `SettingsExpandableItem` **行内展开**(用户否掉了弹抽屉样式),同一时间只展开一项。
-- **默认音质 = 无损 FLAC**:大会员直接拿 flac/dolby;非大会员或无无损源的歌在 `pickStream` 自动降级到可用最高(192K),不比旧默认差,也省得大会员手动切。大会员取流优先 wbi 签名端点(见陷阱 22)。
+- **默认音质 = 无损 FLAC**:大会员直接拿 flac/dolby;非大会员或无无损源的歌在 `pickStream` 自动降级到可用最高(192K),不比旧默认差,也省得大会员手动切。大会员取流优先 wbi 签名端点(见陷阱 22)。**改设置立即生效**:设置页写 `SettingsStore` 后调 `viewModel.reloadCurrentForQuality()` → service remove+add 当前项换 resolver(陷阱 23),离线曲静默跳过。
 - 倍速持久化在 `SettingsStore.playbackSpeed`;⚠ app 启动 collect settings **必须 `launch(Dispatchers.Main)`**——appScope 是 Dispatchers.Default,MediaController 跨线程调 `setPlaybackSpeed` 直接 IllegalStateException 崩(踩过)。
 - 睡眠定时只存内存不持久化(睡醒残留倒计时比丢设置更糟);到点只 pause 不 toggle,否则恰好暂停时被反手起播。
 - 硬币数是 nav 的 `data.money`,`data.coin` 是 B 币余额常缺省(docs §9);进「我的」tab 静默刷一次资料(只刷一次防 collect 循环)。
@@ -162,13 +169,15 @@ app/src/main/java/dev/avsong/
 - 歌单详情头部「播放」= 整队替换(`playWithFill(replace=true)`);**点行仍是插播不换队**(用户定的交互)。
 - 显式队列操作按 mediaId 去重:playNext 已在队列 = 重插到当前曲后;addToQueue 已在队列 = 不加。连点长按堆出一串重复歌的教训。
 - ⚠ 开 shuffle 必须把 repeatMode 从 ONE 拉回 ALL——ExoPlayer 里 ONE 优先级高于 shuffle,否则「当前曲无限循环」(`cyclePlayMode` 和 `toggleShuffle` 都有此防护,新入口也要做)。
-- 交叉淡入淡出手写(Media3 1.x 无 crossfade API):曲末 6s 渐弱→自动切换→2.5s 渐强;⚠ 渐强必须挂 `onMediaItemTransition(reason=AUTO)`——`onPlayWhenReadyChanged` 自动切歌时不触发(踩过,表现为切歌后没声音);单曲循环同一首不算切歌;手动切歌/暂停/seek 立即回满音量。
+- 交叉淡入淡出手写(Media3 1.x 无 crossfade API):曲末按设置 `crossfadeMs`(0=关闭,默认 6s)渐弱→自动切换→2.5s 渐强;⚠ 只有「确实渐弱过」(`crossfadeFrom != null`)才做渐强——否则(时长未知/中途起播/功能关闭)会把新曲开头置 0 静音;渐强必须挂 `onMediaItemTransition(reason=AUTO)`——`onPlayWhenReadyChanged` 自动切歌时不触发(踩过,表现为切歌后没声音);单曲循环同一首不算切歌;手动切歌/暂停/seek 立即回满音量。
+- **播放错误自愈(service 侧,UI 关着也生效)**:有下一首时,非网络错误延迟 1.2s 自动跳(提示「已自动跳过」,连续 3 首失败停止);断网不跳,原地等网络恢复后 `prepare+play`(提示「网络已恢复」)。UI 只在 `!state.hasNext` 时弹带「重试」的 Snackbar,避免和自愈抢戏。service→UI 的提示走进程内 `PlaybackNotices`(SharedFlow),由 MainViewModel 并入全局提示条。
 - 歌单卡片播放三态高亮:MainViewModel `markPlayingPlaylist("folder:<id>"/"collection:<seasonId>"/"local:<id>")`,player 状态必须**以参数传入**组合(无参普通函数不会重组,实测)。⚠ B 站接口无播放数,卡片徽标放**项数**(media_count/total)。
 
 ### 播放页与迷你条
 
 - 播放页 = 组合内 `AnimatedVisibility` 上滑覆盖面板(AvSongApp 里 Scaffold 外层 Box),**非导航页、非 ModalBottomSheet**(实测透明容器+全屏内容的 ModalBottomSheet 不接收任何输入);`BackHandler` 收起;**根节点必须 `clickable(null-indication){}` 消费点击**,否则点击/拖动穿透到后面内容(误切歌、误导航)。
 - 信息卡/控制卡 = blur(3dp) 封面 + `surfaceContainerHigh.copy(alpha = dark 0.85f / 浅 0.92f)`;进度条 = WaveformSeekBar 44 根伪随机竖条,已播部分 `clipRect` 像素级裁剪,拖动中只显示预览、松手才 seek;控制键裸白图标(浅色下经 `CompositionLocalProvider(LocalContentColor)` 注入 onSurface)。
+- **封面区手势**:下滑收起面板(阈值 120dp)、左右滑切歌(阈值 72dp)。手势挂在背景封面 `Box` 上,只接卡片/歌词没盖住的空白区域——别挂根节点,否则会抢歌词滚动/进度条拖动;右滑走 `previousItem()`(`seekToPreviousMediaItem`),**不用** `previous()`(Media3 在播放 >3s 时是先回开头,手势用户会以为没切)。
 - **爱心(收藏态)= 双区合并判定** `favCheckedBili || 本地歌单任一含当前曲`(本地半区从 localPlaylistsState 实时派生;弹窗 onDismissWithState 只回写 B 站半区)。(2026-10-15 补:**乐观更新**——点击即置 favCheckedBili=false 爱心秒灭,`unfavoriteEverywhere` 完成后经 `unfavResult`(bvid→B 站半区是否仍亮)StateFlow 校正,B 站失败回滚为亮;**爱心键 combinedClickable 必须 indication=null**——默认方形涟漪在爱心上很难看(用户实测点名,与全局「小控件裸点无涟漪」约定一致)) 亮爱心点击 = **一键取消收藏**(`unfavoriteEverywhere(bvid)`:B 站所有收藏夹 + 所有本地歌单,需登录;未登录 B 站半区失败本地半区仍生效);灭 = 弹「收藏到」双区弹窗;**长按 = 无论状态都弹管理弹窗**(combinedClickable 需 ExperimentalFoundationApi)。
 - **歌单中心定版(2026-10-15 用户两度改版,参考网易云设计图)= 两级 tab + 列表行**——顶部**两个大 tab**(左对齐文字式:「网络歌单」「本地歌单」)+ 右上「+」(网络=新建收藏夹,本地=新建本地歌单);网络歌单 tab 内按**分区标题**(合集/我创建的/收藏的)分组,内容一律**列表行 PlaylistRow**(56dp 方图 + 标题 + 「N 首」副标题 + 右 chevron;正在播本歌单时 chevron 位换音波条/播放三角,点击=暂停/续播;长按弹菜单)。旧的两列网格 PlaylistCard/formatPlaylistCount/GridCells 已删,`PlaylistScreen` 改 `LazyColumn`。⚠ 大块替换务必人工核对闭合括号层数(本次 end_marker 定位少一层 `}` 导致组件定义悬空、unresolved 全报);LazyColumn 版要 import `foundation.lazy.LazyColumn/items`与 `automirrored.filled.KeyboardArrowRight`(文件原是 grid 版 import,只换结构会漏)。
 
@@ -208,6 +217,7 @@ app/src/main/java/dev/avsong/
 - 「存入本地歌单」**统一走 FavoritePickerDialog 双区**(上半 B 站收藏夹、下半本地歌单,勾选=存入/移出、就地新建)——独立的存歌单菜单项已删(与收藏重复,用户要求收敛)。
 - 播放本地歌单 `playLocalPlaylist`:快照全量内存、无补全循环;**离线联动 = 按 bvid 查 `DownloadedStore` 元数据拿 fileName→`file://` 填 audioUrl**——⚠ 别用 fileOf 拼文件名(标题快照与下载时不一致)。
 - 已下载:文件名 `<bvid>_<安全标题>.m4a`(防同名覆盖);`scanOrphans()` 开页双向同步(剪「有记录无文件」、补「有文件无记录」);下载页顶栏放大镜 = 本地过滤搜索(纯内存不走网络)。
+- **离线封面**:下载完成把封面存 `files/covers/<bvid>.jpg`(≤4MB),`DownloadedTrack.coverUrl` 写本地 `file://`;旧记录/孤儿扫描经 `DownloadedStore.coverFor(track)` 本地优先回退远程。读取下载曲一律走 `coverFor`,删除下载时连封面一起删;否则断网/Coil 缓存淘汰后就是灰块。
 - **下载队列(2026-11-15 补齐)= 并发可调 + 进度 + 暂停/续传 + 取消/重试**:并发上限在设置「下载并发」(1~3,默认串行;越高越容易撞 -412),`DownloadManager.pump()` 按上限拉起 job;进度按已收字节/Content-Length;暂停保留 `.part`(边下边写 `<bvid>_<标题>.m4a.part`),恢复按已有字节发 `Range` 续传——206 追加 / 200 清空重下 / 416 清掉重来一次,完成后改名成正式文件;**暂停/取消/失败三态由协程取消 + 任务表状态区分**(PAUSED 保 .part,取消删 .part,失败留 .part 可重试);队列状态全在内存,进程被杀后排队任务消失,残留 `.part` 在 DownloadManager 构造时清理(此时必无活任务)。
 - 未做(等真需要):下载目录可选(需 SAF/content URI,整条存储链要改)、共享目录。
 

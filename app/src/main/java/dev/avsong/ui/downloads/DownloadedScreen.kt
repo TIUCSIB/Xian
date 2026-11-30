@@ -133,7 +133,7 @@ fun DownloadedScreen(
             bvid = t.bvid,
             title = t.title,
             artist = t.artist,
-            coverUrl = t.coverUrl,
+            coverUrl = app.downloadedStore.coverFor(t),
             durationSec = t.durationSec,
             audioUrl = android.net.Uri.fromFile(f).toString(),
         )

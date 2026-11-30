@@ -54,9 +54,10 @@
 
 - [x] ~~登录入口不统一~~(已统一走 `LoginEntryDialog` 弹窗,旧整页 `LoginScreen`/`Routes.LOGIN` 已删)
 - [x] ~~未连接时指令乱序~~(2026-11-15 排队路径加 `commandMutex` 串行;已连接路径仍是同步执行,混合场景的极端交错低频)
-- [ ] `WbiSign` 已实现但全链路未使用(匿名不需要);做登录时一并启用并补单测
+- [x] ~~纯逻辑单测~~(2026-11-30):`app/src/test` 覆盖选流/时长/直达解析/LRC 解析与双语合并/WBI 签名;`./gradlew.bat testDebugUnitTest`
+- [ ] `WbiSign` 算法已有单测,但全链路仍未使用(匿名不需要);做登录高音质时再接入
 - [ ] `FakeSongRepository` 仅测试链路;若 CI 化考虑加 fake 驱动 UI 测试
-- [ ] release 构建未验证(minify 关闭);上架前开 R8 + 测 proguard 规则
+- [x] ~~release 构建未验证~~(2026-11-30):R8 + shrinkResources 已开,`assembleRelease` 产出 ~17MB(debug 40MB),MuMu 安装/启动/恢复播放冒烟通过;正式发布前仍需全功能真机回归
 - [ ] 无应用图标自适应蒙版细节(目前音符前景 + 纯色底,够用)
 
 ## 长期想法(不承诺)

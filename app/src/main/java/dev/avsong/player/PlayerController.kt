@@ -93,6 +93,12 @@ class PlayerController(private val context: Context) {
     fun skipToNext() = withController { it.seekToNext() }
     fun skipToPrevious() = withController { it.seekToPrevious() }
 
+    /**
+     * 强制切到上一首(不重启当前曲)。播放页右滑手势用:
+     * 硬件/UI 的「上一首」按 Media3 语义在播放超过 3s 时会先回开头,手势用户期望直接换歌。
+     */
+    fun skipToPreviousItem() = withController { it.seekToPreviousMediaItem() }
+
     /** 出错后重试(重新 prepare,会再次走 bili:// resolver 取新直链)。 */
     fun retry() = withController { ctrl ->
         ctrl.prepare()
@@ -288,6 +294,22 @@ class PlayerController(private val context: Context) {
     /** 给播放页挂/摘画面 surface(摘传 null)。MediaController 支持 surface 命令透传。 */
     fun setVideoSurface(surface: android.view.Surface?) = withController { it.setVideoSurface(surface) }
 
+    /**
+     * 音质设置变更后重载当前曲:service 侧「移除+原位插回」换一个新 MediaSource,
+     * 强制走 resolver 按新音质重新取链(旧源已缓存直链,不会自己重取)。
+     * 离线曲/无当前曲时为 false,不影响播放。
+     */
+    fun reloadCurrentItem(onResult: (Boolean) -> Unit = {}) {
+        scope.launch {
+            val future = controller().sendCustomCommand(
+                androidx.media3.session.SessionCommand(MusicService.COMMAND_RELOAD_CURRENT, android.os.Bundle.EMPTY),
+                android.os.Bundle.EMPTY,
+            )
+            val result = withContext(Dispatchers.IO) { runCatching { future.get() }.getOrNull() }
+            onResult(result?.extras?.getBoolean(MusicService.EXTRA_RELOADED) ?: false)
+        }
+    }
+
     fun release() {
         controller?.release()
         controller = null
@@ -299,19 +321,34 @@ class PlayerController(private val context: Context) {
      */
     fun playerState(): Flow<PlayerState> = callbackFlow {
         val ctrl = controller()
+        // 队列快照缓存:每次播放事件都重建整条队列太贵(978 首 = 978 次跨 binder 读取)。
+        // 只有时间线/随机顺序变化才失效;进度、缓冲、播放态等事件复用同一份 list。
+        var cachedQueue: List<QueueEntry>? = null
+        fun emit() {
+            val state = ctrl.toState(cachedQueue)
+            if (cachedQueue == null) cachedQueue = state.queue
+            trySend(state)
+        }
         val listener = object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
-                trySend(ctrl.toState())
+                if (events.containsAny(
+                        Player.EVENT_TIMELINE_CHANGED,
+                        Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED,
+                    )
+                ) {
+                    cachedQueue = null
+                }
+                emit()
             }
 
             // 视频尺寸变化(切 MV 源/切歌)单独推一次:onEvents 的 toState 里 videoSize
             // 也在读,但尺寸事件可能不触发任何其它事件,单独兜一下
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
-                trySend(ctrl.toState())
+                emit()
             }
         }
         ctrl.addListener(listener)
-        trySend(ctrl.toState())
+        emit()
         awaitClose { ctrl.removeListener(listener) }
     }
 }
@@ -346,6 +383,11 @@ data class PlayerState(
      * controller 跨 binder 回读 —— UI 的 MV 开关/画面层以此为准,不做本地记忆。
      */
     val isVideo: Boolean = false,
+    /**
+     * 是否还有下一首(算过 repeat/shuffle)。播放失败时 UI 据此决定是否让 service 自动跳过:
+     * 有下一首 = service 会自愈,不再弹「重试」Snackbar 抢戏。
+     */
+    val hasNext: Boolean = false,
 )
 
 /** 队列里的一项(仅展示字段)。 */
@@ -356,10 +398,10 @@ data class QueueEntry(
     val artworkUri: String?,
 )
 
-internal fun MediaController.toState(): PlayerState {
+internal fun MediaController.toState(cachedQueue: List<QueueEntry>? = null): PlayerState {
     val item: MediaItem? = currentMediaItem
     val meta: MediaMetadata = item?.mediaMetadata ?: MediaMetadata.EMPTY
-    val queue = (0 until mediaItemCount).map { i ->
+    val queue = cachedQueue ?: (0 until mediaItemCount).map { i ->
         val m = getMediaItemAt(i)
         val md = m.mediaMetadata
         QueueEntry(
@@ -396,5 +438,6 @@ internal fun MediaController.toState(): PlayerState {
         videoHeight = videoSize.height,
         // MV 态:controller 侧读不到 item.uri(trap 17),靠 service 切换时写进 metadata extras 的标记
         isVideo = meta.extras?.getBoolean(MusicService.EXTRA_IS_VIDEO) == true,
+        hasNext = hasNextMediaItem(),
     )
 }

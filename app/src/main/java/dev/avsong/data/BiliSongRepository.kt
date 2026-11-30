@@ -63,8 +63,8 @@ object BiliSongRepository : SongRepository {
 
     /** 粘贴 BV 号 / av 号 / b23.tv 短链 / 分享链接 → 直接解析成单首(不走搜索接口)。 */
     override suspend fun resolveDirect(query: String): Song? = withContext(Dispatchers.IO) {
-        val bvid: String? = Regex("BV[0-9A-Za-z]{10}").find(query)?.value
-            ?: Regex("av(\\d+)", RegexOption.IGNORE_CASE).find(query)?.groupValues?.get(1)?.let { avToBvidBlocking(it) }
+        val bvid: String? = findBvid(query)
+            ?: findAvNumber(query)?.let { avToBvidBlocking(it.toString()) }
             // b23.tv 短链(手机分享复制的都是它):跟随 302 拿最终 URL,从中抠 BV/av 号
             ?: if (query.contains("b23.tv", ignoreCase = true)) resolveB23ShortLink(query) else null
         bvid?.let { runCatching { viewToSongBlocking(it) }.getOrNull() }
@@ -72,7 +72,7 @@ object BiliSongRepository : SongRepository {
 
     /** b23.tv 短链解析:GET 跟随重定向到最终 URL,从中提取 BV/av 号。失败返回 null(交给普通搜索)。 */
     private fun resolveB23ShortLink(query: String): String? = runCatching {
-        val shortUrl = Regex("https?://b23\\.tv/\\S+").find(query)?.value
+        val shortUrl = findB23Link(query)
             ?: "https://b23.tv/" + query.substringAfter("b23.tv/").trim().trimEnd('/', ',')
         val request = Request.Builder().url(shortUrl)
             .header("User-Agent", BiliConstants.UA)
@@ -80,9 +80,8 @@ object BiliSongRepository : SongRepository {
             .get().build()
         BiliHttp.client.newCall(request).execute().use { resp ->
             val finalUrl = resp.request.url.toString()
-            Regex("BV[0-9A-Za-z]{10}").find(finalUrl)?.value
-                ?: Regex("av(\\d+)", RegexOption.IGNORE_CASE).find(finalUrl)?.groupValues?.get(1)
-                    ?.let { avToBvidBlocking(it) }
+            findBvid(finalUrl)
+                ?: findAvNumber(finalUrl)?.let { avToBvidBlocking(it.toString()) }
         }
     }.getOrNull()
 
@@ -384,22 +383,9 @@ object BiliSongRepository : SongRepository {
     private fun pickStream(dash: Dash): AudioStream {
         val flac = dash.flac?.audio?.takeIf { it.baseUrl.isNotBlank() }
         val dolby = dash.dolby?.audio?.maxByOrNull { it.bandwidth }?.takeIf { it.baseUrl.isNotBlank() }
-        val regular = dash.audio.filter { it.baseUrl.isNotBlank() }.ifEmpty { null }
-            ?: throw IOException("无可用音频流(可能需要大会员)")
-        val best = regular.maxByOrNull { it.bandwidth }!! // 免费上限 192K=30280
-
+        val regular = dash.audio.filter { it.baseUrl.isNotBlank() }
         val quality = SettingsStore.state.value.quality
-        val picked = when (quality) {
-            dev.avsong.ui.settings.SettingsStore.Quality.LOSSLESS -> flac ?: dolby ?: best
-            else -> {
-                val target = quality.id
-                // 用户指定档位精确命中(192K=30280 的 id 就是档位)
-                regular.firstOrNull { it.id == target }
-                    // 目标不可用:取 id 不高于目标里的最高档,再兜底最高档
-                    ?: regular.filter { it.id <= target }.maxByOrNull { it.id }
-                    ?: best
-            }
-        }
+        val picked = pickAudioStream(flac, dolby, regular, quality)
         if (dev.avsong.BuildConfig.DEBUG) {
             // 排查「大会员仍走 192K」:一眼看出响应里到底有没有 flac/dolby,以及最终选的档位
             android.util.Log.d(
@@ -504,4 +490,43 @@ internal fun parseDuration(s: String): Long {
         3 -> parts[0] * 3600 + parts[1] * 60 + parts[2]
         else -> 0
     }
+}
+
+/** 从任意文本(PV 号/分享文案/URL)里抠 BV 号;找不到返回 null。 */
+internal fun findBvid(text: String): String? =
+    Regex("BV[0-9A-Za-z]{10}").find(text)?.value
+
+/** 抠 av 号(忽略大小写);找不到返回 null。 */
+internal fun findAvNumber(text: String): Long? =
+    Regex("av(\\d+)", RegexOption.IGNORE_CASE)
+        .find(text)?.groupValues?.get(1)?.toLongOrNull()
+
+/** 抠 b23.tv 短链(分享文案里常混中文/emoji);找不到返回 null。 */
+internal fun findB23Link(text: String): String? =
+    Regex("https?://b23\\.tv/\\S+").find(text)?.value
+
+/**
+ * 选流核心(纯函数,单测覆盖):目标档位不可用时取不高于目标的最高档,全都没有再兜底最高档;
+ * LOSSLESS 目标优先 flac→dolby→常规最高。
+ */
+internal fun pickAudioStream(
+    flac: AudioStream?,
+    dolby: AudioStream?,
+    regular: List<AudioStream>,
+    quality: SettingsStore.Quality,
+): AudioStream {
+    val usable = regular.filter { it.baseUrl.isNotBlank() }
+    val best = usable.maxByOrNull { it.bandwidth }
+    if (quality == SettingsStore.Quality.LOSSLESS) {
+        flac?.takeIf { it.baseUrl.isNotBlank() }?.let { return it }
+        dolby?.takeIf { it.baseUrl.isNotBlank() }?.let { return it }
+        return best ?: throw IOException("无可用音频流(可能需要大会员)")
+    }
+    if (usable.isEmpty()) throw IOException("无可用音频流(可能需要大会员)")
+    val target = quality.id
+    // 用户指定档位精确命中(192K=30280 的 id 就是档位)
+    return usable.firstOrNull { it.id == target }
+        // 目标不可用:取 id 不高于目标里的最高档,再兜底最高档
+        ?: usable.filter { it.id <= target }.maxByOrNull { it.id }
+        ?: best!!
 }

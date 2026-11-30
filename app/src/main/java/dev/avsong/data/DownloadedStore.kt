@@ -49,6 +49,14 @@ class DownloadedStore(context: Context) {
 
     fun fileOf(track: DownloadedTrack): File? = musicDir()?.resolve(track.fileName)
 
+    /** 下载时落盘的本地封面(旧记录可能没有)。 */
+    fun coverFileOf(bvid: String): File? =
+        File(appContext.filesDir, "covers/$bvid.jpg").takeIf { it.exists() && it.length() > 0 }
+
+    /** 展示用封面:本地优先,旧记录回退远程 URL(离线时可能看不到)。 */
+    fun coverFor(track: DownloadedTrack): String? =
+        coverFileOf(track.bvid)?.let { android.net.Uri.fromFile(it).toString() } ?: track.coverUrl
+
     suspend fun load() {
         val raw = datastore.data.first()[KEY] ?: return
         val list = runCatching {
@@ -62,10 +70,11 @@ class DownloadedStore(context: Context) {
         persist(listOf(track) + _state.value.filterNot { it.bvid == track.bvid })
     }
 
-    /** 删除记录 + 磁盘文件;返回是否删掉了文件(供 UI 反馈)。 */
+    /** 删除记录 + 磁盘文件(音频 + 本地封面);返回是否删掉了音频文件(供 UI 反馈)。 */
     suspend fun remove(bvid: String): Boolean {
         val track = _state.value.firstOrNull { it.bvid == bvid } ?: return false
         val deleted = fileOf(track)?.takeIf { it.exists() }?.delete() ?: true
+        coverFileOf(bvid)?.delete()
         persist(_state.value.filterNot { it.bvid == bvid })
         return deleted
     }
@@ -92,11 +101,12 @@ class DownloadedStore(context: Context) {
             val stem = f.name.substringBeforeLast('.')
             val head = stem.substringBefore('_')
             val isBvid = head.startsWith("BV", ignoreCase = true) || head.startsWith("av", ignoreCase = true)
+            val bvid = if (isBvid) head else stem
             DownloadedTrack(
-                bvid = if (isBvid) head else stem,
+                bvid = bvid,
                 title = if (isBvid) stem.substringAfter('_').ifBlank { stem } else stem,
                 artist = "",
-                coverUrl = null,
+                coverUrl = coverFileOf(bvid)?.let { android.net.Uri.fromFile(it).toString() },
                 fileName = f.name,
                 sizeBytes = f.length(),
                 downloadedAt = f.lastModified(),

@@ -45,6 +45,8 @@ object SettingsStore {
         val playbackSpeed: Float = 1.0f,
         /** 下载并发上限(1~3,持久化;默认串行。并发越高越容易撞 B 站限流 -412)。 */
         val downloadConcurrency: Int = 1,
+        /** 曲末淡出时长(ms,持久化;0=关闭交叉淡入淡出。默认 6s 与旧硬编码一致)。 */
+        val crossfadeMs: Int = 6_000,
     )
 
     /** 倍速档位(「我的」页可选;循环切换同序)。 */
@@ -67,6 +69,7 @@ object SettingsStore {
     private val KEY_DANMAKU_MODE = intPreferencesKey("danmaku_mode")
     private val KEY_SPEED = floatPreferencesKey("playback_speed")
     private val KEY_DOWNLOAD_CONCURRENCY = intPreferencesKey("download_concurrency")
+    private val KEY_CROSSFADE = intPreferencesKey("crossfade_ms")
 
     fun init(context: Context) {
         if (appContext == null) appContext = context.applicationContext
@@ -82,6 +85,7 @@ object SettingsStore {
             danmakuMode = p[KEY_DANMAKU_MODE] ?: 0,
             playbackSpeed = p[KEY_SPEED]?.takeIf { it > 0f } ?: 1.0f,
             downloadConcurrency = (p[KEY_DOWNLOAD_CONCURRENCY] ?: 1).coerceIn(1, 3),
+            crossfadeMs = (p[KEY_CROSSFADE] ?: 6_000).coerceIn(0, 9_000),
         )
     }
 
@@ -110,6 +114,13 @@ object SettingsStore {
         val v = value.coerceIn(1, 3)
         _state.update { it.copy(downloadConcurrency = v) }
         scope.launch { datastore.edit { it[KEY_DOWNLOAD_CONCURRENCY] = v } }
+    }
+
+    /** 交叉淡入淡出时长(0=关闭,3/6/9s);MusicService 监听该值即时启停。 */
+    fun setCrossfadeMs(value: Int) {
+        val v = value.coerceIn(0, 9_000)
+        _state.update { it.copy(crossfadeMs = v) }
+        scope.launch { datastore.edit { it[KEY_CROSSFADE] = v } }
     }
 
     /** 倍速变更:落盘并即时应用到播放器(播放中也能立刻变速)。 */
