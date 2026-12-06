@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -24,7 +25,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 
 /**
  * 骨架屏:加载中的灰色占位块列表。
@@ -96,14 +99,22 @@ fun SkeletonList(
     }
 }
 
-/**
- * 歌单页骨架(2026-10-16):匹配 PlaylistRow 的列表行结构(56dp 方图 + 标题条 + 「N 首」条),
- * 而不是旧的两列网格卡。歌单页从网格改列表行后,SkeletonGrid 已不匹配(用户实测:骨架样式不对)。
- */
+// 实际卡片和骨架共用竖版比例,图片加载完成后不会突然变高。
+internal const val PLAYLIST_COVER_ASPECT_RATIO = 0.74f
+
+/** 固定姿态让骨架也像桌上散落的书,重组和滚动不会随机跳动。 */
+internal fun playlistBookPose(index: Int): Triple<Float, Float, Float> {
+    val rotation = floatArrayOf(-4.5f, 2.8f, -1.8f, 4.2f, -3.2f, 1.6f)[index % 6]
+    val x = floatArrayOf(-4f, 3f, 2f, -3f, 4f, -2f)[index % 6]
+    val y = floatArrayOf(2f, -3f, 3f, -2f, 1f, -1f)[index % 6]
+    return Triple(rotation, x, y)
+}
+
+/** 两列竖版封面;内部用普通 Row,避免嵌入外层网格后双重滚动。 */
 @Composable
-fun SkeletonPlaylistRows(
-    rows: Int = 6,
+fun SkeletonPlaylistGrid(
     modifier: Modifier = Modifier,
+    count: Int = 6,
 ) {
     val transition = rememberInfiniteTransition(label = "skeleton")
     val alpha by transition.animateFloat(
@@ -117,37 +128,36 @@ fun SkeletonPlaylistRows(
     )
     val blockColor = MaterialTheme.colorScheme.surfaceVariant
 
-    Column(modifier = modifier.padding(top = 8.dp)) {
-        repeat(rows) {
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        repeat((count + 1) / 2) { row ->
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                Box(
-                    Modifier
-                        .size(56.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(blockColor.copy(alpha = alpha)),
-                )
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth(0.55f)
-                            .height(16.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(blockColor.copy(alpha = alpha)),
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Box(
-                        Modifier
-                            .fillMaxWidth(0.25f)
-                            .height(12.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(blockColor.copy(alpha = alpha)),
-                    )
+                repeat(2) { column ->
+                    if (row * 2 + column < count) {
+                        val pose = playlistBookPose(row * 2 + column)
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .graphicsLayer {
+                                    rotationZ = pose.first
+                                    translationX = pose.second.dp.toPx()
+                                    translationY = pose.third.dp.toPx()
+                                }
+                                .zIndex((count - (row * 2 + column)).toFloat()),
+                        ) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(PLAYLIST_COVER_ASPECT_RATIO)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(blockColor.copy(alpha = alpha)),
+                            )
+                        }
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
                 }
             }
         }

@@ -2,6 +2,8 @@ package dev.avsong.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -106,28 +108,36 @@ object Routes {
     const val SEARCH = "search"
     const val PLAYLIST = "playlist"
     const val MINE = "mine"
-    const val FOLDER = "library/folder/{folderId}?title={title}"
-    const val COLLECTION = "library/collection/{mid}/{seasonId}?title={title}"
-    const val LOCAL_PLAYLIST = "library/local/{playlistId}?title={title}"
+    const val FOLDER = "library/folder/{folderId}?title={title}&cover={cover}"
+    const val COLLECTION = "library/collection/{mid}/{seasonId}?title={title}&cover={cover}"
+    const val LOCAL_PLAYLIST = "library/local/{playlistId}?title={title}&cover={cover}"
     const val DOWNLOADED = "library/downloaded"
     const val PLAY_HISTORY = "library/play-history"
     const val PLAYBACK_SETTINGS = "library/playback-settings"
     const val ABOUT = "library/about"
 
-    fun folder(id: Long, title: String): String =
-        "library/folder/$id?title=${android.net.Uri.encode(title)}"
+    fun folder(id: Long, title: String, cover: String? = null): String =
+        "library/folder/$id?title=${android.net.Uri.encode(title)}" + coverQuery(cover)
 
-    fun collection(mid: Long, seasonId: Long, title: String): String =
-        "library/collection/$mid/$seasonId?title=${android.net.Uri.encode(title)}"
+    fun collection(mid: Long, seasonId: Long, title: String, cover: String? = null): String =
+        "library/collection/$mid/$seasonId?title=${android.net.Uri.encode(title)}" + coverQuery(cover)
 
-    fun localPlaylist(id: Long, title: String): String =
-        "library/local/$id?title=${android.net.Uri.encode(title)}"
+    fun localPlaylist(id: Long, title: String, cover: String? = null): String =
+        "library/local/$id?title=${android.net.Uri.encode(title)}" + coverQuery(cover)
+
+    private fun coverQuery(cover: String?): String =
+        if (cover.isNullOrBlank()) "" else "&cover=${android.net.Uri.encode(cover)}"
 }
 
 /** 顶级 tab 路由 → 对应 tab;非 tab 页(播放/队列/登录/收藏夹内容)返回 null。 */
 private fun routeToTab(route: String?): TopTab? = TopTab.entries.firstOrNull { it.route == route }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private fun isPlaylistDetailRoute(route: String?): Boolean =
+    route?.startsWith("library/folder/") == true ||
+        route?.startsWith("library/collection/") == true ||
+        route?.startsWith("library/local/") == true
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalSharedTransitionApi::class)
 @Composable
 fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
     val state by viewModel.state.collectAsState()
@@ -487,16 +497,27 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
+            SharedTransitionLayout(Modifier.fillMaxSize()) {
+                val sharedScope = this
             NavHost(
                 navController = navController,
                 startDestination = Routes.HOME,
-                // 页面切换过渡:200ms 淡入 + 12dp 上移,替代硬切(用户 2026-10-14 采纳优化清单)
                 enterTransition = {
-                    fadeIn(tween(200)) + slideInVertically(tween(200)) { it / 12 }
+                    val playlistMotion = initialState.destination.route == Routes.PLAYLIST || targetState.destination.route == Routes.PLAYLIST || isPlaylistDetailRoute(initialState.destination.route) || isPlaylistDetailRoute(targetState.destination.route)
+                    if (playlistMotion) fadeIn(tween(420)) else fadeIn(tween(200)) + slideInVertically(tween(200)) { it / 12 }
                 },
-                exitTransition = { fadeOut(tween(200)) },
-                popEnterTransition = { fadeIn(tween(200)) + slideInVertically(tween(200)) { it / 12 } },
-                popExitTransition = { fadeOut(tween(200)) + slideOutVertically(tween(200)) { it / 12 } },
+                exitTransition = {
+                    val playlistMotion = initialState.destination.route == Routes.PLAYLIST || targetState.destination.route == Routes.PLAYLIST || isPlaylistDetailRoute(initialState.destination.route) || isPlaylistDetailRoute(targetState.destination.route)
+                    if (playlistMotion) fadeOut(tween(420)) else fadeOut(tween(200))
+                },
+                popEnterTransition = {
+                    val playlistMotion = initialState.destination.route == Routes.PLAYLIST || targetState.destination.route == Routes.PLAYLIST || isPlaylistDetailRoute(initialState.destination.route) || isPlaylistDetailRoute(targetState.destination.route)
+                    if (playlistMotion) fadeIn(tween(420)) else fadeIn(tween(200)) + slideInVertically(tween(200)) { it / 12 }
+                },
+                popExitTransition = {
+                    val playlistMotion = initialState.destination.route == Routes.PLAYLIST || targetState.destination.route == Routes.PLAYLIST || isPlaylistDetailRoute(initialState.destination.route) || isPlaylistDetailRoute(targetState.destination.route)
+                    if (playlistMotion) fadeOut(tween(420)) else fadeOut(tween(200)) + slideOutVertically(tween(200)) { it / 12 }
+                },
             ) {
                 composable(Routes.HOME) {
                     HomeScreen(
@@ -549,11 +570,11 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                     val localPlaylists by viewModel.localPlaylistStore.playlists.collectAsState()
                     PlaylistScreen(
                         onOpenFolder = { folder ->
-                            navController.navigate(Routes.folder(folder.id, folder.title))
+                            navController.navigate(Routes.folder(folder.id, folder.title, folder.cover))
                         },
                         onOpenCollection = { collection ->
                             navController.navigate(
-                                Routes.collection(collection.mid, collection.seasonId, collection.title),
+                                Routes.collection(collection.mid, collection.seasonId, collection.title, collection.cover),
                             )
                         },
                         onPlayFolder = { folder -> viewModel.playFolderPlaylist(folder.id) },
@@ -571,9 +592,11 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                         onDeleteLocalPlaylist = { pl -> viewModel.deleteLocalPlaylist(pl.id) },
                         onRenameLocalPlaylist = { pl, name -> viewModel.renameLocalPlaylist(pl.id, name) },
                         onOpenLocalPlaylist = { pl ->
-                            navController.navigate(Routes.localPlaylist(pl.id, pl.name))
+                            navController.navigate(Routes.localPlaylist(pl.id, pl.name, pl.tracks.firstOrNull()?.coverUrl))
                         },
                         onPlayLocalPlaylist = { pl -> viewModel.playLocalPlaylist(pl.id) },
+                        sharedTransitionScope = sharedScope,
+                        animatedVisibilityScope = this,
                     )
                 }
                 composable(Routes.MINE) {
@@ -648,9 +671,13 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                 composable(Routes.FOLDER) { entry ->
                     val folderId = entry.arguments?.getString("folderId")?.toLongOrNull() ?: 0L
                     val title = entry.arguments?.getString("title") ?: "收藏夹"
+                    val heroCover = entry.arguments?.getString("cover")
                     FolderContentScreen(
                         folderId = folderId,
                         folderTitle = title,
+                        heroCover = heroCover,
+                        sharedTransitionScope = sharedScope,
+                        animatedVisibilityScope = this,
                         onBack = { navController.popBackStack() },
                         // 点歌=插到当前曲后立即播,不替换队列(与搜索页一致);播放全部/随机播放仍整队
                         onPlay = { songs, index -> viewModel.playNow(songs[index]) },
@@ -675,10 +702,14 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                     val mid = entry.arguments?.getString("mid")?.toLongOrNull() ?: 0L
                     val seasonId = entry.arguments?.getString("seasonId")?.toLongOrNull() ?: 0L
                     val title = entry.arguments?.getString("title") ?: "合集"
+                    val heroCover = entry.arguments?.getString("cover")
                     CollectionContentScreen(
                         mid = mid,
                         seasonId = seasonId,
                         fallbackTitle = title,
+                        heroCover = heroCover,
+                        sharedTransitionScope = sharedScope,
+                        animatedVisibilityScope = this,
                         onBack = { navController.popBackStack() },
                         // 点歌=插到当前曲后立即播,不替换队列(与搜索页一致);播放全部/随机播放仍整队
                         onPlay = { songs, index -> viewModel.playNow(songs[index]) },
@@ -701,9 +732,13 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                 }
                 composable(Routes.LOCAL_PLAYLIST) { entry ->
                     val playlistId = entry.arguments?.getString("playlistId")?.toLongOrNull() ?: 0L
+                    val heroCover = entry.arguments?.getString("cover")
                     LocalPlaylistContentScreen(
                         playlistId = playlistId,
                         viewModel = viewModel,
+                        heroCover = heroCover,
+                        sharedTransitionScope = sharedScope,
+                        animatedVisibilityScope = this,
                         onBack = { navController.popBackStack() },
                         // 点歌=插到当前曲后立即播,不替换队列(与收藏夹/合集详情一致);播放全部/随机播放仍整队
                         onPlay = { songs, index -> viewModel.playNow(songs[index]) },
@@ -725,6 +760,7 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                     )
                 }
             }
+        }
         }
     }
 
