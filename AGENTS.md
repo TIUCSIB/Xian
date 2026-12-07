@@ -114,6 +114,7 @@ app/src/main/java/dev/avsong/
 25. **队列快照缓存**:`PlayerController.playerState()` 的 queue 只在 `EVENT_TIMELINE_CHANGED`/`EVENT_SHUFFLE_MODE_ENABLED_CHANGED` 时重建(978 首队列每次事件全量跨 binder 读太贵)。新增队列增删/移动入口必须确认会触发 timeline 事件,否则队列抽屉不刷新。
 26. **自定义 session 命令要注册两处**:`onConnect` 的 AvailableSessionCommands + `onCustomCommand` 分支缺一不可;漏注册时 `sendCustomCommand` 静默失败,表现为「点了没反应」。现有:`TOGGLE_VIDEO`、`RELOAD_CURRENT`。
 27. **读下载曲封面用 `DownloadedStore.coverFor(track)`**:下载完成会把封面落盘到 `files/covers/<bvid>.jpg` 并优先返回本地 URI;直接读 `track.coverUrl` 的旧记录是远程 URL,断网/Coil 缓存淘汰后就是灰块。删除下载时要连本地封面一起删。
+28. **冷启动恢复现场 = 暂停态,不自动续播**(2026-12-06 真机用户反馈「退出重开自己响起来」):`restore()` 只 setMediaItems + prepare,新建 ExoPlayer 的 `playWhenReady` 恒 false。⚠ 恢复流程里**绝不能调 `pause()`**——会触发 `IS_PLAYING_CHANGED` → `saveSnapshot`,而 prepare 完成前 `currentPosition=0`,把快照里的真实进度覆盖成 0;恢复期间靠 `restoring` 标志屏蔽落盘。另:**稳定播放期间 ExoPlayer 不发任何事件**,只靠 `persistenceListener` 保存的话最后一次落盘永远停在「刚开始播」(position≈0),播放中被杀重开进度回开头——进度靠 `startPeriodicSave` 每 3s 落盘(必须跑 `fadeScope`/Main,读 `isPlaying`/`currentPosition` 不能在 IO 的 `scope` 上)。`force-stop` 不走 `onDestroy`,别指望退出前那次保存。验证手段:`adb shell run-as dev.avsong cat files/datastore/playback_state.preferences_pb` 读快照 JSON(`positionMs` 缺失 = 值为 0,`encodeDefaults=false` 会省略默认值)。
 
 ## 代码约定
 
@@ -138,7 +139,7 @@ app/src/main/java/dev/avsong/
 
 ### 全局视觉约束(用户明确要求,新增视觉元素前先看)
 
-- **纯色扁平:禁渐变、禁阴影(elevation/dropShadow)、禁边框**。显式例外仅三处:首页精选卡底部黑纱渐变、歌单卡封面底部黑纱渐变(保证白色图标可读)、会员徽章描边。
+- **纯色扁平:禁渐变、禁阴影(elevation/dropShadow)、禁边框**。显式例外仅两处:歌单卡封面底部黑纱渐变(保证白色图标可读)、会员徽章描边。
 - 图标一律裸图标无圆底(CircleButton 已删);色板/历史 chip/× 等小控件 `clickable(indication = null)`——裸 Icon+clickable 的默认涟漪是方形底,难看。
 - 黄色品牌色仅深色模式;浅色 primary 用压深变体(柠檬黄浅色 `#7E7000`)。深浅两态都由 seed 色相派生(`ThemeStore.ThemeState(dark, seed, customHue)`),换配色只动 `ui/theme/Theme.kt`。
 - 字体 Noto Sans SC 变量字体(`res/font/`,17.7MB):**必须单文件同时覆盖 CJK+拉丁**——Latin-only 字体缺 CJK 字形,系统回退字体不认 wght 轴,`FontWeight.Bold` 对中文完全失效(踩过)。换字体=替换 TTF + `Type.kt` 一处。
@@ -179,7 +180,7 @@ app/src/main/java/dev/avsong/
 - 信息卡/控制卡 = blur(3dp) 封面 + `surfaceContainerHigh.copy(alpha = dark 0.85f / 浅 0.92f)`;进度条 = WaveformSeekBar 44 根伪随机竖条,已播部分 `clipRect` 像素级裁剪,拖动中只显示预览、松手才 seek;控制键裸白图标(浅色下经 `CompositionLocalProvider(LocalContentColor)` 注入 onSurface)。
 - **封面区手势**:下滑收起面板(阈值 120dp)、左右滑切歌(阈值 72dp)。手势挂在背景封面 `Box` 上,只接卡片/歌词没盖住的空白区域——别挂根节点,否则会抢歌词滚动/进度条拖动;右滑走 `previousItem()`(`seekToPreviousMediaItem`),**不用** `previous()`(Media3 在播放 >3s 时是先回开头,手势用户会以为没切)。
 - **爱心(收藏态)= 双区合并判定** `favCheckedBili || 本地歌单任一含当前曲`(本地半区从 localPlaylistsState 实时派生;弹窗 onDismissWithState 只回写 B 站半区)。(2026-10-15 补:**乐观更新**——点击即置 favCheckedBili=false 爱心秒灭,`unfavoriteEverywhere` 完成后经 `unfavResult`(bvid→B 站半区是否仍亮)StateFlow 校正,B 站失败回滚为亮;**爱心键 combinedClickable 必须 indication=null**——默认方形涟漪在爱心上很难看(用户实测点名,与全局「小控件裸点无涟漪」约定一致)) 亮爱心点击 = **一键取消收藏**(`unfavoriteEverywhere(bvid)`:B 站所有收藏夹 + 所有本地歌单,需登录;未登录 B 站半区失败本地半区仍生效);灭 = 弹「收藏到」双区弹窗;**长按 = 无论状态都弹管理弹窗**(combinedClickable 需 ExperimentalFoundationApi)。
-- **歌单中心定版(2026-10-15 用户两度改版,参考网易云设计图)= 两级 tab + 列表行**——顶部**两个大 tab**(左对齐文字式:「网络歌单」「本地歌单」)+ 右上「+」(网络=新建收藏夹,本地=新建本地歌单);网络歌单 tab 内按**分区标题**(合集/我创建的/收藏的)分组,内容一律**列表行 PlaylistRow**(56dp 方图 + 标题 + 「N 首」副标题 + 右 chevron;正在播本歌单时 chevron 位换音波条/播放三角,点击=暂停/续播;长按弹菜单)。旧的两列网格 PlaylistCard/formatPlaylistCount/GridCells 已删,`PlaylistScreen` 改 `LazyColumn`。⚠ 大块替换务必人工核对闭合括号层数(本次 end_marker 定位少一层 `}` 导致组件定义悬空、unresolved 全报);LazyColumn 版要 import `foundation.lazy.LazyColumn/items`与 `automirrored.filled.KeyboardArrowRight`(文件原是 grid 版 import,只换结构会漏)。
+- **歌单中心定版(2026-12-06 现行)= 两级 tab + 两列封面画廊**——顶部**两个大 tab**(左对齐文字式:「网络歌单」「本地歌单」)+ 右上「+」(网络=新建收藏夹/添加合集,本地=新建本地歌单);网络歌单 tab 内按**分区标题**(合集/收藏夹)分组,内容一律**两列竖版封面卡** `PlaylistCard`(`LazyVerticalGrid(GridCells.Fixed(2))`,56dp→竖版宽高比 `PLAYLIST_COVER_ASPECT_RATIO=0.74`;固定微旋姿态 `playlistBookPose`;封面底部黑纱上放播放键,当前歌单换音波条/播放三角,点击=暂停/续播;长按弹菜单)。卡片封面经 `PlaylistSharedElement` 与详情页头部做共享转场(key=`playlist-cover:<type>:<id>`,路由 query 带 `cover` 兜底首屏封面)。⚠ 旧规则曾写「列表行 PlaylistRow/LazyColumn」,2026-12-06 已整版替换为封面画廊,不要再改回列表行;修改此页务必同时核对 `SkeletonPlaylistGrid` 骨架与 `PlaylistSharedElement` 的 key 一致。
 
 - **歌单详情多选(2026-10-15 四改定版)= 原地多选,页面结构不变**——用户三次否掉(常驻勾选圈/换顶栏「已选N/M」界面):最终形态=头部「多选」胶囊是**开关**(点亮变黄+文案「完成」),进入后**只有行前出现勾选圈 + 底部浮出操作栏**,顶栏/头部封面/播放下载胶囊全部保持原样,看起来就是「同一页多了一列勾选框」。操作栏=计数行(已选 N 首 + 全选/反选)+ 等宽按钮行(下载/收藏/下一首/入队/移除);MultiSelectTopBar 已删。⚠ 教训:**批量操作不要换页面骨架**(换顶栏/隐藏头部会被感知成跳转新页面);行内勾选圈与行点击分离用「外层 Row 无点击 + 内层 Row combinedClickable」。
 
@@ -195,20 +196,23 @@ app/src/main/java/dev/avsong/
 
 ### 首页
 
-- 版式:黄色圆角块与 `HorizontalPager` 同层叠放——黄块只包到卡片 0.82 高度,卡下沿压深色底、右缘露下一张卡边。`FEATURED_COUNT=3`:轮播 = take(3),列表 = drop(3) + rankOffset=3 接名次;**onPlay 仍传整榜**(包装成 `onPlay(homeSongs, index + 3)`),迷你条/歌单上下文才不缺歌。
-- 精选卡自动轮播 8s/页:⚠ 末页吸附位被夹住时 currentPage 永远到不了 size-1,按「到末页回卷」写必卡死——用「上轮请求页这轮未到达」检测回卷第 0 页;别监听 interactionSource 判用户操作(程序化滚动也发事件,会把自己误判成用户操作永久暂停)。
-- 播放键三态:正在播本曲=暂停图标、暂停中/非本曲=播放图标;当前曲点卡走 onPlayPause,**别让按钮停在旧状态**。
-- 定位当前播放悬浮钮:榜内无当前曲不出现;`locateInHome` 找不到**静默返回不弹提示**(按钮本就只在榜内含当前曲时出现)。
+- **版式 = 整页一个「弧形滚筒」列表**(2026-12-06 用户参考图改版,旧黄色精选轮播 + 榜单两段式已删):`ui/home/WheelSongList.kt`(列表/吸附/焦点行/加载更多)+ `WheelSongRow.kt`(单行)。实现要点:
+  - `LazyColumn` + `contentPadding = 视口半高`,首尾都能滚到正中;
+  - 弧形变换分两层,**封面不在倾斜层里**:外层行只做弧线横移(`translationX = d² × 64dp`,正中行最靠左、越往上下越往右退)+ 淡出(`alpha = 1 − |d| × 0.75`);内层「文字 + 播放键」绕左缘中点 `rotationZ = d × 15°`(上方行左高右低、下方行左低右高,正中行摆正)。⚠ 倾斜挂在整行上会把正圆封面压成椭圆/方角(实测);⚠ 只用 `rotationX` 没有可见的「歪」,必须用 `rotationZ`。变换全在 `graphicsLayer {}` 里读 `listState.layoutInfo` 现算,滚动只重绘不重组(与 `LyricView` 圆柱弧度同一套做法)。
+  - **吸附**:松手后把离中线最近的行 `animateScrollBy` 到正中。⚠ 目标行必须在补齐循环**外**锁定一次——每轮重选「最近行」时两行几乎等距会在相邻行间来回跳,稳定停在两行中间(实测偏 30dp)。别用 `animateScrollToItem`(那是行顶对齐视口上缘)。
+  - 焦点行(离中线最近)= 歌名加粗 + 行尾播放键;键的语义:当前曲且在播 → 暂停/续播(`onTogglePlayPause`),否则播放该曲。**点任意行 = 播放该曲**(`onPlay(整榜, index)`,不再有 `drop(3)` 偏移)。长按弹菜单(下一首播放/加入队列/收藏/下载),四项与 `SongRow` 一致。
+  - 首屏第 0 行居中,上方空半屏——`contentPadding = 视口半高` 的必然结果;要填标题条需用户确认。
+- 定位当前播放悬浮钮:榜内无当前曲不出现;`locateInHome` 找不到**静默返回不弹提示**。`onLocate` 现在直接返回整榜下标(无 `-3`);`HomeScreen` 里 `locateRequest` 初值 −1 + 判 `< 0` 跳过,只在点按钮时触发(初值 0 会在每次进首页时白跑一次 `onLocate()`)。
 - 下拉刷新 `PullToRefreshBox`:指示器必须自绘纯色圆(`ui/common/RefreshIndicator.kt`,组件库 Indicator 带 elevation 阴影违反禁阴影);空态必须由可滚动容器承载(静态 Column 不产生 nested scroll,「下拉重试」是摆设)。
-- 五源机制(MainViewModel `HomeSource`/`homeCache`)保留但 UI 已摘除,首页只展示热歌榜;恢复只需 UI 接线。配方 docs §13(⚠ 五源接口 duration 是秒、入状态前 `distinctBy { it.bvid }` 防 LazyColumn 重复 key 崩溃)。
+- 五源机制(MainViewModel `HomeSource`/`homeCache`)保留但 UI 已摘除,首页只展示热歌榜;恢复只需 UI 接线。配方 docs §13(⚠ 五源接口 duration 是秒、入状态前 `distinctBy { it.bvid }` 防 LazyColumn 重复 key 崩溃)。热歌榜翻页「新增为 0 即停」,榜单很长(实测滑 140+ 次仍在加载),属数据源特性。
 
 ### 歌单中心与详情页
 
 - 「歌单」tab = 四类歌单:本地歌单 / 合集 / 我创建的 / 收藏的;两列网格卡片(PlaylistCard)。合集 = 本地订阅(`CollectionStore`)∪ B 站「我追的合集」(collected/list 的 type==21 条目,⚠ **`platform=web` 必带**,不带则合集条目不返回);B 站没有「订阅合集列表」接口(自己 mid 查返回的是自建合集)。配方 docs §14。
 - 取消订阅 = **先 POST unfav 真取消 B 站侧**(未追过报错则忽略)再删本地订阅,否则会"复活";删除/取消成功后 `onBack()`,歌单页在返回回调里 `refreshIfLoaded()` 拉新。删除失败不再静默(就地红字/弹窗报 `actionError`)。
-- 详情页(收藏夹/合集/本地)共用 `ui/library/PlaylistDetailContent.kt`:沉浸头部(blur 封面垫底;收藏夹封面接口不回,用第一首 coverUrl 兜底)+ 播放/随机双胶囊 + 行尾 ⋯ 菜单(下一首播放/加入队列/下载/收藏/移出)+ 长按同款菜单 + 歌单内搜索 + 定位钮 + 补全进度行。本地歌单薄包装(loading/hasMore 恒 false),专属「从歌单移除」经 `removeSongLabel` 参数;合集条目无 owner,UP 名为空时副标题不渲染。
+- 详情页(收藏夹/合集/本地)共用 `ui/library/PlaylistDetailContent.kt`:沉浸头部(blur 封面垫底;收藏夹封面接口不回,用第一首 coverUrl 兜底;网格页点进来的封面由路由 `cover` query 兜底)+ 播放/下载/多选三胶囊 + 行尾 ⋯ 菜单(下一首播放/加入队列/下载/收藏/移出)+ 长按同款菜单 + 歌单内搜索 + 定位钮 + 补全进度行。本地歌单薄包装(loading/hasMore 恒 false),专属「从歌单移除」经 `removeSongLabel` 参数;合集条目无 owner,UP 名为空时副标题不渲染。
 - 歌单内搜索:进入搜索态即 `loadAll()` 拉全量(978 首大合集必须全量才搜得到);点过滤子集播过滤子集——**用引用相等(`playing === state.songs`)区分普通列表与过滤列表,别按下标**(实测点第 3 首播出全量第 3 首的坑)。
-- 定位钮:目标未加载时先逐次 loadMore 再滚(LazyColumn 只有可见项,长列表里未加载的行定位不到)。
+- 定位钮:只在当前曲位于**已加载**曲目时出现并滚动(用 `animateScrollToItem`,LazyColumn 只组合可见项)。不实现"自动翻页找当前曲"——无法预知当前曲是否在后续分页,盲目翻完 978 首大合集仍找不到是糟糕体验;首页定位钮同理(榜内无当前曲不出现)。
 - 曲目行当前曲:**播放中**显示音波条,**暂停中回退为播放三角**——只判 isCurrent 不看 isPlaying 会装成在播(踩过)。位置一律**叠在封面上**(见「播放与队列」去序号条)。
 
 ### 本地歌单与下载

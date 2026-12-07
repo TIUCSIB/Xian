@@ -108,6 +108,8 @@ class MainViewModel(
     private val homeCache = mutableMapOf<HomeSource, List<Song>>()
     private var popularPage = 1
     private var rankPage = 1
+    /** 首页请求代次:切源/下拉刷新都会自增,旧请求响应回来时代次不符直接丢弃。 */
+    private var homeGeneration = 0
 
     init {
         viewModelScope.launch {
@@ -214,6 +216,7 @@ class MainViewModel(
 
     fun selectHomeSource(source: HomeSource) {
         if (_state.value.homeSource == source && homeCache.containsKey(source)) return
+        homeGeneration++ // 切源作废在途的首页请求
         _state.update {
             it.copy(
                 homeSource = source,
@@ -235,7 +238,9 @@ class MainViewModel(
     fun loadHome(force: Boolean = false) {
         val source = _state.value.homeSource
         if (!force && homeCache.containsKey(source)) return
+        val gen = ++homeGeneration
         viewModelScope.launch {
+            fun stale() = gen != homeGeneration || _state.value.homeSource != source
             _state.update {
                 it.copy(homeLoading = true, homeError = null, homeNeedsLogin = false)
             }
@@ -256,6 +261,8 @@ class MainViewModel(
                 // 列表用 bvid 作 LazyColumn key,重复 key 会直接崩 —— 统一去重后入状态。
                 // 「最近」尤其需要:同一视频看了多个分P会有多条同 bvid 记录。
                 .distinctBy { it.bvid }
+                // 切源/刷新后到达的旧响应,不写状态也不写缓存
+                if (stale()) return@launch
                 homeCache[source] = songs
                 _state.update {
                     it.copy(
@@ -267,10 +274,12 @@ class MainViewModel(
                     )
                 }
             } catch (e: NotLoggedInException) {
+                if (stale()) return@launch
                 _state.update {
                     it.copy(homeSongs = emptyList(), homeLoading = false, homeNeedsLogin = true)
                 }
             } catch (e: Exception) {
+                if (stale()) return@launch
                 _state.update {
                     it.copy(
                         homeSongs = emptyList(),
@@ -287,12 +296,16 @@ class MainViewModel(
         val cur = _state.value
         if (cur.homeSource != HomeSource.POPULAR && cur.homeSource != HomeSource.RANKING) return
         if (!cur.homeHasMore || cur.homeLoadingMore || cur.homeLoading) return
+        val source = cur.homeSource
+        val gen = homeGeneration
         viewModelScope.launch {
+            fun stale() = gen != homeGeneration || _state.value.homeSource != source
             _state.update { it.copy(homeLoadingMore = true) }
             try {
-                if (cur.homeSource == HomeSource.RANKING) {
+                if (source == HomeSource.RANKING) {
                     // 热歌榜:接口无总量字段,新增为 0(到底/循环)即停
                     val next = repository.getRankingPage(rankPage + 1)
+                    if (stale()) return@launch
                     val base = _state.value.homeSongs
                     val merged = (base + next).distinctBy { it.bvid }
                     rankPage += 1
@@ -306,6 +319,7 @@ class MainViewModel(
                     }
                 } else {
                     val next = repository.getPopular(popularPage + 1)
+                    if (stale()) return@launch
                     // 翻页期间可能已切源/换页,基于最新状态合并
                     val base = _state.value.homeSongs
                     val merged = (base + next.items).distinctBy { it.bvid }
@@ -320,13 +334,14 @@ class MainViewModel(
                     }
                 }
             } catch (e: Exception) {
+                if (stale()) return@launch
                 _state.update { it.copy(homeLoadingMore = false) }
             }
         }
     }
 
     /**
-     * 「定位当前播放」:在当前首页列表里找当前曲的行下标(UI 的列表是整榜 drop(3),可直接当行号用)。
+     * 「定位当前播放」:返回当前曲在首页整榜中的真实下标,循环槽位由 UI 换算。
      * 目标尚未加载时最多续拉 [maxExtraPages] 页(热歌榜/热门支持翻页,歌曲可能在更后面的页)。
      * 找不到就静默返回 null,不弹提示 —— 按钮本就只在榜内含当前曲时出现,
      * 走到这里多半是实时榜刷新把歌挤出了已加载页,弹 Toast 只会打扰(用户明确要求去掉)。
@@ -420,23 +435,44 @@ class MainViewModel(
     fun loadMoreSearch() {
         val cur = _state.value.search as? SearchUiState.Result ?: return
         if (!cur.hasMore || cur.loadingMore || cur.keyword.isEmpty()) return
+        // 捕获代次+关键词+页码:翻页响应回来时若用户已搜新词/刷新,旧响应必须丢弃,
+        // 否则 A 关键词的迟到页会覆盖 B 关键词结果(初次搜索有 searchGeneration 校验,翻页此前没有)。
+        val gen = searchGeneration
+        val keyword = cur.keyword
+        val page = cur.page
         viewModelScope.launch {
-            _state.update { it.copy(search = cur.copy(loadingMore = true)) }
+            fun stale(): Boolean {
+                val now = _state.value.search as? SearchUiState.Result ?: return true
+                return gen != searchGeneration || now.keyword != keyword || _state.value.query.trim() != keyword
+            }
+            _state.update {
+                val s = it.search as? SearchUiState.Result ?: return@update it
+                if (stale()) it else it.copy(search = s.copy(loadingMore = true))
+            }
             try {
-                val next = repository.search(cur.keyword, cur.page + 1)
-                val merged = (cur.songs + next.items).distinctBy { it.bvid }
+                val next = repository.search(keyword, page + 1)
+                if (stale()) return@launch
                 _state.update {
+                    val s = it.search as? SearchUiState.Result ?: return@update it
+                    // 基于响应到达时的最新结果合并,不用请求前捕获的 cur(防止中间状态被回退)
+                    val merged = (s.songs + next.items).distinctBy { it.bvid }
                     it.copy(
-                        search = cur.copy(
+                        search = s.copy(
                             songs = merged,
-                            page = cur.page + 1,
+                            page = page + 1,
                             hasMore = next.hasMore,
                             loadingMore = false,
                         ),
                     )
                 }
             } catch (e: Exception) {
-                _state.update { it.copy(search = cur.copy(loadingMore = false)) }
+                // 过期请求连 loading 状态都不要动,否则会把新词结果的 loadingMore 误清
+                if (!stale()) {
+                    _state.update {
+                        val s = it.search as? SearchUiState.Result ?: return@update it
+                        it.copy(search = s.copy(loadingMore = false))
+                    }
+                }
             }
         }
     }
@@ -476,12 +512,13 @@ class MainViewModel(
      * 播放:直接整队入列。真实 B 站歌曲用 bili:// URI,
      * ExoPlayer 加载时才经 ResolvingDataSource 现取直链(3h 过期问题天然自愈)。
      */
-    fun playQueue(songs: List<Song>, startIndex: Int) {
+    fun playQueue(songs: List<Song>, startIndex: Int): Int {
         // 记录 bvid→aid,收藏操作要用(搜索结果/榜单/收藏夹条目尽量带 aid)
         songs.forEach { if (it.aid > 0) aidCache[it.bvid] = it.aid }
         val items = songs.map { it.toMediaItem() }
-        // 「最近播放」点哪首就从哪首的进度续播;其他源 resumePositionMs 恒为 0
-        playerController.playQueue(
+        // 「最近播放」点哪首就从哪首的进度续播;其他源 resumePositionMs 恒为 0。
+        // 返回真正生效的 session 代次,补全循环据此判断用户是否已换队。
+        return playerController.playQueue(
             items,
             startIndex,
             songs.getOrNull(startIndex)?.resumePositionMs ?: 0L,
@@ -496,11 +533,19 @@ class MainViewModel(
      * 单曲循环必须先退出——REPEAT_MODE_ONE 优先级高于 shuffle,否则=当前曲无限循环(见 cyclePlayMode)。
      */
     fun playQueueShuffled(songs: List<Song>) {
-        if (_state.value.player.repeatMode == Player.REPEAT_MODE_ONE) {
-            playerController.setRepeatMode(Player.REPEAT_MODE_ALL)
-        }
-        playerController.setShuffle(true)
-        playQueue(songs, 0)
+        // 模式与换队合并成一个 controller 命令,避免首次连接/快速点击时
+        // 「设置 shuffle」和「setMediaItems」顺序错乱(三条独立 launch 不保证顺序)。
+        val repeatMode = if (_state.value.player.repeatMode == Player.REPEAT_MODE_ONE) {
+            Player.REPEAT_MODE_ALL
+        } else null
+        songs.forEach { if (it.aid > 0) aidCache[it.bvid] = it.aid }
+        playerController.playQueue(
+            songs.map { it.toMediaItem() },
+            0,
+            0L,
+            shuffle = true,
+            repeatMode = repeatMode,
+        )
     }
 
     /**
@@ -541,8 +586,9 @@ class MainViewModel(
                     return@launch
                 }
                 markPlayingPlaylist("folder:$folderId", first.songs.first())
-                playQueue(first.songs, 0)
-                val session = playerController.session
+                // 用 playQueue 返回的真实代次,而不是事后读 session ——
+                // 后者在首次连接尚未完成时可能拿到旧值,导致补全被误中止或追加进新队列。
+                val session = playQueue(first.songs, 0)
                 var songs = first.songs
                 var page = 1
                 var hasMore = first.hasMore
@@ -581,8 +627,7 @@ class MainViewModel(
                     return@launch
                 }
                 markPlayingPlaylist("collection:$seasonId", first.songs.first())
-                playQueue(first.songs, 0)
-                val session = playerController.session
+                val session = playQueue(first.songs, 0)
                 var songs = first.songs
                 var page = 1
                 var hasMore = first.hasMore
@@ -795,6 +840,9 @@ class MainViewModel(
     /** 播放页右滑:直接上一首(不按「超过 3s 先回开头」的按钮语义)。 */
     fun previousItem() = playerController.skipToPreviousItem()
     fun seekTo(ms: Long) = playerController.seekTo(ms)
+
+    /** 歌词选句:seek 并起播(暂停态下选句也要马上出声)。 */
+    fun seekToAndPlay(ms: Long) = playerController.seekToAndPlay(ms)
     fun retryPlayback() = playerController.retry()
     fun playAt(index: Int) = playerController.playAt(index)
 

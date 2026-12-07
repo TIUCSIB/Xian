@@ -57,11 +57,11 @@ fun BatchFavoriteDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("收藏 \$songCount 首到") },
+        title = { Text("收藏 $songCount 首到") },
         text = {
             Column(Modifier.fillMaxWidth()) {
                 when {
-                    error != null -> Text("加载失败:\$error", color = MaterialTheme.colorScheme.error)
+                    error != null -> Text("加载失败:$error", color = MaterialTheme.colorScheme.error)
                     folders == null -> Box(
                         Modifier.fillMaxWidth().height(160.dp),
                         contentAlignment = Alignment.Center,

@@ -8,6 +8,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.builtins.ListSerializer
@@ -31,6 +33,18 @@ data class DownloadedTrack(
 )
 
 /**
+ * 合并下载记录:[incoming] 按 bvid 覆盖同名旧记录并置顶,其余保持原有顺序。
+ * 纯函数,便于 JVM 单测验证并发完成时的「不互相覆盖」语义。
+ */
+internal fun mergeDownloadedTracks(
+    existing: List<DownloadedTrack>,
+    incoming: List<DownloadedTrack>,
+): List<DownloadedTrack> {
+    val incomingIds = incoming.map { it.bvid }.toSet()
+    return incoming + existing.filterNot { it.bvid in incomingIds }
+}
+
+/**
  * 已下载歌曲的元数据持久化(DataStore JSON 列表,最新在前,按 bvid 去重)。
  * 音频文件本身在 getExternalFilesDir(MUSIC)(应用私有,卸载即清);这里只存「哪首下了/叫什么/多大」。
  * load() 自愈:文件被系统/用户清掉后剔除条目;scanOrphans() 把「有文件无元数据」的旧下载
@@ -42,6 +56,13 @@ class DownloadedStore(context: Context) {
     private val datastore = appContext.downloadedDataStore
     private val _state = MutableStateFlow<List<DownloadedTrack>>(emptyList())
     val state: StateFlow<List<DownloadedTrack>> = _state.asStateFlow()
+
+    /**
+     * 读-改-写整体互斥:多首下载并发完成时,若各自基于旧 _state 拼列表再整体写回,
+     * 后写者会抹掉先写者(只剩最后一首)。DataStore.edit 本身串行,但救不了编辑前
+     * 已算好的旧列表。这里把「读当前列表→合并→写回」包进同一把锁。
+     */
+    private val writeMutex = Mutex()
 
     /** 下载/播放共用的落盘目录(与 MainViewModel.downloadSong 同一处)。 */
     fun musicDir(): File? =
@@ -57,8 +78,8 @@ class DownloadedStore(context: Context) {
     fun coverFor(track: DownloadedTrack): String? =
         coverFileOf(track.bvid)?.let { android.net.Uri.fromFile(it).toString() } ?: track.coverUrl
 
-    suspend fun load() {
-        val raw = datastore.data.first()[KEY] ?: return
+    suspend fun load() = writeMutex.withLock {
+        val raw = datastore.data.first()[KEY] ?: return@withLock
         val list = runCatching {
             json.decodeFromString(ListSerializer(DownloadedTrack.serializer()), raw)
         }.getOrDefault(emptyList())
@@ -66,17 +87,17 @@ class DownloadedStore(context: Context) {
         _state.value = list.filter { fileOf(it)?.exists() == true }
     }
 
-    suspend fun add(track: DownloadedTrack) {
-        persist(listOf(track) + _state.value.filterNot { it.bvid == track.bvid })
+    suspend fun add(track: DownloadedTrack) = writeMutex.withLock {
+        persist(mergeDownloadedTracks(_state.value, listOf(track)))
     }
 
     /** 删除记录 + 磁盘文件(音频 + 本地封面);返回是否删掉了音频文件(供 UI 反馈)。 */
-    suspend fun remove(bvid: String): Boolean {
-        val track = _state.value.firstOrNull { it.bvid == bvid } ?: return false
+    suspend fun remove(bvid: String): Boolean = writeMutex.withLock {
+        val track = _state.value.firstOrNull { it.bvid == bvid } ?: return@withLock false
         val deleted = fileOf(track)?.takeIf { it.exists() }?.delete() ?: true
         coverFileOf(bvid)?.delete()
         persist(_state.value.filterNot { it.bvid == bvid })
-        return deleted
+        deleted
     }
 
     /**
@@ -86,8 +107,8 @@ class DownloadedStore(context: Context) {
      * 文件名约定 `<bvid>_<标题>.m4a`(bvid 以 BV/av 开头);不合约定的(历史遗留纯标题名)
      * 用整个文件名当 bvid 兜底 —— 反正 mediaId 只要唯一即可,离线播放不依赖它是真 bvid。
      */
-    suspend fun scanOrphans() {
-        val dir = musicDir() ?: return
+    suspend fun scanOrphans() = writeMutex.withLock {
+        val dir = musicDir() ?: return@withLock
         // 先剪失效
         val alive = _state.value.filter { fileOf(it)?.exists() == true }
         if (alive.size != _state.value.size) persist(alive)
@@ -96,7 +117,7 @@ class DownloadedStore(context: Context) {
             ?.filter { it.name !in known }
             ?.sortedByDescending { it.lastModified() }
             .orEmpty()
-        if (orphans.isEmpty()) return
+        if (orphans.isEmpty()) return@withLock
         val made = orphans.map { f ->
             val stem = f.name.substringBeforeLast('.')
             val head = stem.substringBefore('_')
@@ -112,7 +133,7 @@ class DownloadedStore(context: Context) {
                 downloadedAt = f.lastModified(),
             )
         }
-        persist(made + _state.value)
+        persist(mergeDownloadedTracks(_state.value, made))
     }
 
     private suspend fun persist(list: List<DownloadedTrack>) {

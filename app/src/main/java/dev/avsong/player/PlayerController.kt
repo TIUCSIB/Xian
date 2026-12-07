@@ -75,11 +75,20 @@ class PlayerController(private val context: Context) {
         items: List<MediaItem>,
         startIndex: Int = 0,
         startPositionMs: Long = 0L,
-    ) = withController { ctrl ->
-        _session++
-        ctrl.setMediaItems(items, startIndex, startPositionMs)
-        ctrl.prepare()
-        ctrl.play()
+        shuffle: Boolean? = null,
+        repeatMode: Int? = null,
+    ): Int {
+        // 先预留代次,再异步连接/下发 MediaController 命令。调用方随后读取 session
+        // 时拿到的就是这次换队的 token,不会因首次连接尚未完成而读到旧值。
+        val session = ++_session
+        withController { ctrl ->
+            repeatMode?.let { ctrl.repeatMode = it }
+            shuffle?.let { ctrl.shuffleModeEnabled = it }
+            ctrl.setMediaItems(items, startIndex, startPositionMs)
+            ctrl.prepare()
+            ctrl.play()
+        }
+        return session
     }
 
     fun playPause() = withController { ctrl ->
@@ -90,6 +99,17 @@ class PlayerController(private val context: Context) {
     fun pause() = withController { it.pause() }
 
     fun seekTo(positionMs: Long) = withController { it.seekTo(positionMs) }
+
+    /**
+     * seek 并起播(歌词选句用):暂停态下点/选某句歌词,用户意图是「从这句开始听」,
+     * 只 seek 不 play 会停在原地不动(用户报的 bug)。进度条拖动不走这里——
+     * 暂停态拖进度条不自动播是通行行为。
+     */
+    fun seekToAndPlay(positionMs: Long) = withController { ctrl ->
+        if (ctrl.playbackState == Player.STATE_IDLE) ctrl.prepare()
+        ctrl.seekTo(positionMs)
+        ctrl.play()
+    }
     fun skipToNext() = withController { it.seekToNext() }
     fun skipToPrevious() = withController { it.seekToPrevious() }
 
@@ -243,9 +263,9 @@ class PlayerController(private val context: Context) {
     fun setPlaybackSpeed(speed: Float) = withController { it.setPlaybackSpeed(speed) }
 
     /** 一键清空播放队列:同时停止播放(mini 条随 currentMediaId 置空消失);自增 session 中止在跑的补全。 */
-    fun clearQueue() = withController {
-        _session++
-        it.clearMediaItems()
+    fun clearQueue() {
+        _session++ // 同步递增,补全循环能立刻看到中止信号
+        withController { it.clearMediaItems() }
     }
 
     /**

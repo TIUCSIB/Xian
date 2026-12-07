@@ -29,6 +29,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -62,6 +65,16 @@ class MusicService : MediaSessionService() {
 
     // 节流:两次保存至少间隔 3s,避免频繁写盘
     private var lastSaveElapsed = 0L
+
+    // 恢复现场进行中:期间 saveSnapshot 不落盘(见 saveSnapshot 注释)。只在主线程读写
+    @Volatile private var restoring = false
+    private var periodicSaveJob: Job? = null
+    private var restoreJob: Job? = null
+    private var restoreGuardJob: Job? = null
+    @Volatile private var destroyed = false
+    @Volatile private var latestSnapshotVersion = 0L
+    // 事件、定时器和 onDestroy 可能同时提交快照,串行化避免旧快照覆盖新快照。
+    private val snapshotMutex = Mutex()
 
     override fun onCreate() {
         super.onCreate()
@@ -149,7 +162,10 @@ class MusicService : MediaSessionService() {
         exoPlayer.addListener(errorListener)
         registerNetworkRetry()
         observeCrossfadeSetting()
-        scope.launch { restore(exoPlayer) }
+        // 先在主线程打开恢复闸门,避免读盘期间用户新建的队列被旧快照覆盖。
+        restoring = true
+        startPeriodicSave(exoPlayer)
+        restoreJob = scope.launch { restore(exoPlayer) }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
@@ -164,7 +180,18 @@ class MusicService : MediaSessionService() {
     }
 
     override fun onDestroy() {
-        player?.let { saveSnapshot(it) } // 退出前落盘一次
+        destroyed = true
+        periodicSaveJob?.cancel()
+        restoreGuardJob?.cancel()
+        restoreJob?.cancel()
+        // saveSnapshot 本身只负责从主线程采样,真正写盘在 snapshotMutex 中串行完成。
+        // 这里必须在取消 scope 前等待最后一次写入,否则服务销毁会把它自己的保存任务取消掉。
+        // ⚠ 恢复闸门未关闭且队列为空 = 冷启动过渡态,此时保存会误清磁盘上的旧快照,跳过。
+        player?.let { p ->
+            if (!(restoring && p.mediaItemCount == 0)) {
+                saveSnapshot(p, force = true, waitForWrite = true)
+            }
+        }
         player?.removeListener(persistenceListener)
         player?.removeListener(crossfadeListener)
         player?.removeListener(errorListener)
@@ -188,17 +215,51 @@ class MusicService : MediaSessionService() {
     // ---------- 恢复 ----------
 
     private suspend fun restore(exoPlayer: ExoPlayer) {
-        // 读盘走 IO;ExoPlayer 只能在主线程操作,切回 Main 再恢复
-        val snapshot = withContext(Dispatchers.IO) { store.load() }
-        if (snapshot.isEmpty) return
-        withContext(Dispatchers.Main) {
-            val items = snapshot.items.map { it.toMediaItem() }
-            exoPlayer.setMediaItems(items, snapshot.startIndex.coerceIn(0, items.size - 1), snapshot.positionMs)
-            exoPlayer.shuffleModeEnabled = snapshot.shuffle
-            exoPlayer.repeatMode = snapshot.repeatMode
-            exoPlayer.prepare()
-            // 只在"上次正在播放"时自动续播,否则静默恢复现场
-            if (snapshot.playWhenReady) exoPlayer.play()
+        // 周期保存已在 onCreate 启动,这里只负责应用旧快照并保证恢复闸门一定关闭。
+        var guardedByReady = false
+        try {
+            val snapshot = withContext(Dispatchers.IO) { store.load() }
+            if (snapshot.isEmpty || destroyed || !kotlinx.coroutines.currentCoroutineContext().isActive) return
+            withContext(Dispatchers.Main) {
+                // 读盘期间用户可能已经点歌:有队列就别用旧快照覆盖用户操作。
+                if (destroyed || exoPlayer.mediaItemCount > 0) return@withContext
+                val items = snapshot.items.map { it.toMediaItem() }
+                exoPlayer.setMediaItems(items, snapshot.startIndex.coerceIn(0, items.size - 1), snapshot.positionMs)
+                exoPlayer.shuffleModeEnabled = snapshot.shuffle
+                exoPlayer.repeatMode = snapshot.repeatMode
+                exoPlayer.prepare()
+                // prepare 是异步的,不能在这里立刻解除 restoring。等 READY 后由守卫解除,
+                // 过渡期的 timeline/position=0 事件全部丢弃,原快照才能保住。
+                restoreGuardJob?.cancel()
+                restoreGuardJob = fadeScope.launch {
+                    kotlinx.coroutines.withTimeoutOrNull(10_000) {
+                        kotlinx.coroutines.yield()
+                        while (exoPlayer.playbackState != Player.STATE_READY && isActive) delay(50)
+                    }
+                    if (isActive && !destroyed) restoring = false
+                }
+                guardedByReady = true
+            }
+        } finally {
+            // 空快照/用户已点歌/异常/取消路径:确保闸门一定解除;
+            // 正常恢复路径由 restoreGuardJob 延后解除。
+            if (!guardedByReady) restoring = false
+        }
+    }
+
+    /**
+     * 播放中定期落盘进度。稳定播放期间 ExoPlayer 不发任何事件,persistenceListener 不会触发,
+     * 只靠事件保存的话最后一次落盘永远停在「刚开始播」那一刻(position≈0)——
+     * 播放中被杀/闪退/强制退出后重开,进度回到开头(实测踩过)。暂停态由事件保存覆盖,这里只存播放态。
+     */
+    private fun startPeriodicSave(p: Player) {
+        periodicSaveJob?.cancel()
+        // 必须 Main:循环里读 p.isPlaying / currentPosition,ExoPlayer 只能在主线程访问(scope 是 IO,不能用)
+        periodicSaveJob = fadeScope.launch {
+            while (isActive) {
+                delay(3_000)
+                if (p.isPlaying) saveSnapshot(p)
+            }
         }
     }
 
@@ -459,40 +520,60 @@ class MusicService : MediaSessionService() {
         }
     }
 
-    private fun saveSnapshot(p: Player) {
+    private fun saveSnapshot(
+        p: Player,
+        force: Boolean = false,
+        waitForWrite: Boolean = false,
+    ) {
+        // 恢复现场期间(setMediaItems/prepare 会连发 TIMELINE/PLAYBACK_STATE 事件)不落盘:
+        // 此时的进度/索引是过渡态,写回去会污染快照
+        if (restoring && !force) return
         val now = android.os.SystemClock.elapsedRealtime()
         // 3s 节流;但暂停/切歌(非播放态变化)立即存
         val important = !p.isPlaying
-        if (!important && now - lastSaveElapsed < 3_000) return
+        if (!force && !important && now - lastSaveElapsed < 3_000) return
         lastSaveElapsed = now
 
+        // 采样即分配版本:异步写入真正执行时若发现已有更新版本排在后面,就丢弃自己,
+        // 防止「旧快照的 IO 任务晚于新快照落盘」把进度写回开头。
+        val version = ++latestSnapshotVersion
+        val write: suspend () -> Unit
         if (p.mediaItemCount == 0) {
-            scope.launch { store.clear() }
-            return
-        }
-        val items = (0 until p.mediaItemCount).map { i ->
-            val m = p.getMediaItemAt(i)
-            val md = m.mediaMetadata
-            PlaybackPersistenceStore.PersistedItem(
-                bvid = m.mediaId ?: return@map PlaybackPersistenceStore.PersistedItem("", "", "", null),
-                title = md.title?.toString().orEmpty(),
-                artist = md.artist?.toString().orEmpty(),
-                cover = md.artworkUri?.toString(),
-                // Media3 1.x:uri 挪进了 localConfiguration(裸 m.uri 不存在)
-                uri = m.localConfiguration?.uri?.toString(),
-                durationSec = md.extras?.getLong(dev.avsong.ui.META_DURATION_SEC, 0L) ?: 0L,
-            )
-        }.filter { it.bvid.isNotBlank() }
+            write = {
+                snapshotMutex.withLock {
+                    if (version >= latestSnapshotVersion) store.clear()
+                }
+            }
+        } else {
+            val items = (0 until p.mediaItemCount).map { i ->
+                val m = p.getMediaItemAt(i)
+                val md = m.mediaMetadata
+                PlaybackPersistenceStore.PersistedItem(
+                    bvid = m.mediaId ?: return@map PlaybackPersistenceStore.PersistedItem("", "", "", null),
+                    title = md.title?.toString().orEmpty(),
+                    artist = md.artist?.toString().orEmpty(),
+                    cover = md.artworkUri?.toString(),
+                    // Media3 1.x:uri 挪进了 localConfiguration(裸 m.uri 不存在)
+                    uri = m.localConfiguration?.uri?.toString(),
+                    durationSec = md.extras?.getLong(dev.avsong.ui.META_DURATION_SEC, 0L) ?: 0L,
+                )
+            }.filter { it.bvid.isNotBlank() }
 
-        val snapshot = PlaybackPersistenceStore.Snapshot(
-            items = items,
-            startIndex = p.currentMediaItemIndex.coerceIn(0, items.lastIndex.coerceAtLeast(0)),
-            positionMs = p.currentPosition.coerceAtLeast(0),
-            shuffle = p.shuffleModeEnabled,
-            repeatMode = p.repeatMode,
-            playWhenReady = p.playWhenReady,
-        )
-        scope.launch { store.save(snapshot) }
+            val snapshot = PlaybackPersistenceStore.Snapshot(
+                items = items,
+                startIndex = p.currentMediaItemIndex.coerceIn(0, items.lastIndex.coerceAtLeast(0)),
+                positionMs = p.currentPosition.coerceAtLeast(0),
+                shuffle = p.shuffleModeEnabled,
+                repeatMode = p.repeatMode,
+                playWhenReady = p.playWhenReady,
+            )
+            write = {
+                snapshotMutex.withLock {
+                    if (version >= latestSnapshotVersion) store.save(snapshot)
+                }
+            }
+        }
+        if (waitForWrite) runBlocking(Dispatchers.IO) { write() } else scope.launch { write() }
     }
 
     // ---------- MV 画面切换(自定义 session command,service 侧执行) ----------

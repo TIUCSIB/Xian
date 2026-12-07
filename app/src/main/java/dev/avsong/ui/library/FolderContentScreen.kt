@@ -144,7 +144,10 @@ fun FolderContentScreen(
         BatchFavoriteDialog(
             favRepo = vm.favRepo,
             songCount = songs.size,
-            onConfirm = { folderIds -> onFavoriteBatch(songs, folderIds) },
+            onConfirm = { folderIds ->
+                showBatchFav = null // 先关弹窗再执行批量收藏,否则确认后弹窗仍停留
+                onFavoriteBatch(songs, folderIds)
+            },
             onDismiss = { showBatchFav = null },
         )
     }

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!--
+      Media3 1.x 的 DataSource/MediaSource/MediaSession 核心 API 都标注了 @UnstableApi,
+      但 1.x 的稳定替代不可用(详见 AGENTS.md 版本矩阵)。项目整体接受该 opt-in,
+      避免几十处调用点逐个加 @OptIn 造成噪声。不是 baseline:仍会检查其余所有 lint 规则。
+    -->
+    <issue id="UnsafeOptInUsageError">
+        <option name="opt-in" value="androidx.media3.common.util.UnstableApi" />
+    </issue>
+</lint>

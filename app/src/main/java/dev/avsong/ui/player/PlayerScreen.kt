@@ -28,8 +28,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.Icons
@@ -53,6 +51,8 @@ import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
@@ -139,6 +139,8 @@ fun PlayerScreen(
     /** 封面右滑:始终切上一首(按钮语义在 >3s 时是回开头,见 PlayerController.skipToPreviousItem)。 */
     onPreviousItem: () -> Unit = onPrevious,
     onSeek: (Long) -> Unit,
+    // 歌词选句专用:seek 并起播。进度条拖动仍走 onSeek(暂停态拖进度条不自动播是通行行为)
+    onLyricSeek: (Long) -> Unit,
     onCycleMode: () -> Unit,
     /** 收藏弹窗的本地歌单区(2026-10-15 加):null=不渲染该区。 */
     localPlaylists: List<dev.avsong.data.LocalPlaylist>? = null,
@@ -351,10 +353,13 @@ fun PlayerScreen(
 
     // seek 必须同步刷新本地 position:暂停态下上面的 ticker 不跑,只发 onSeek 的话
     // 播放器位置变了但 UI 还显示旧采样,松手"跳回原位"(用户报的 bug);恢复播放后才见新位置
-    fun seekAndShow(ms: Long) {
+    fun seekAndShow(ms: Long, seek: (Long) -> Unit = onSeek) {
         position = ms
-        onSeek(ms)
+        seek(ms)
     }
+
+    // 歌词选句:同步刷新本地 position(暂停态 ticker 不跑,不刷新会显示旧位置)并起播
+    fun lyricSeekAndShow(ms: Long) = seekAndShow(ms, onLyricSeek)
 
     // 根节点消费点击:面板是覆盖层,不拦截的话点击会穿透到后面的内容(实测踩过)
     Box(
@@ -656,7 +661,9 @@ fun PlayerScreen(
             // MV 态同屏:视频条(真实比例)占上半区居中,歌词区在其下方继续滚动 —— 画面歌词一起看
             if (showLyric) {
                 if (mvActive && !mvFullscreen) {
-                    BoxWithConstraints(
+                    // 这里用真实 VideoSize 算 aspectRatio,不需要 BoxWithConstraints 的 maxWidth/maxHeight,
+                    // 用普通 Box 避免无谓的子组合开销(lint 亦报 UnusedBoxWithConstraintsScope)。
+                    Box(
                         Modifier.fillMaxWidth().weight(0.62f),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -692,7 +699,7 @@ fun PlayerScreen(
                     LyricView(
                         lyric = lyric,
                         positionMs = position,
-                        onSeek = ::seekAndShow,
+                        onSeek = ::lyricSeekAndShow,
                         onArtwork = state.artworkUri != null,
                         modifier = Modifier
                             .fillMaxSize()
