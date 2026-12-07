@@ -1,5 +1,8 @@
 package dev.avsong.ui.library
 
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -85,7 +88,7 @@ import dev.avsong.ui.common.PlayingEqualizer
  * 行尾「⋯」菜单 = 下一首播放 / 加入队列 / 下载 / 移出收藏夹([onRemoveSong] 非空时,收藏夹专属)。
  * 随内容滚动,顶栏只有返回键。
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalSharedTransitionApi::class)
 @Composable
 fun PlaylistDetailContent(
     title: String,
@@ -124,6 +127,9 @@ fun PlaylistDetailContent(
     menuActions: List<Pair<String, () -> Unit>> = emptyList(),
     /** 多选模式批量动作(2026-10-15 加);null=不出「批量管理」入口。 */
     batchActions: BatchActions? = null,
+    playlistKey: String? = null,
+    sharedTransitionScope: SharedTransitionScope? = null,
+    animatedVisibilityScope: AnimatedVisibilityScope? = null,
 ) {
     // 搜索态:顶栏换成搜索框,列表隐藏头部只渲染过滤结果
     var searching by remember { mutableStateOf(false) }
@@ -182,7 +188,8 @@ fun PlaylistDetailContent(
                                 Icon(Icons.Rounded.Search, contentDescription = "搜索歌单内歌曲")
                             }
                         }
-                        if (menuActions.isNotEmpty()) {
+                        // batchActions 单独存在时也要给入口,否则共享组件默认参数下批量管理静默消失
+                        if (menuActions.isNotEmpty() || batchActions != null) {
                             Box {
                                 IconButton(onClick = { moreExpanded = true }) {
                                     Icon(Icons.Rounded.MoreVert, contentDescription = "更多操作")
@@ -261,19 +268,17 @@ fun PlaylistDetailContent(
                         info.totalItemsCount > 0 && last >= info.totalItemsCount - 5
                     }.collect { nearEnd -> if (nearEnd) onLoadMore() }
                 }
-                // 「定位当前播放」:当前曲在本歌单里的曲目下标(-1=不在歌单中,钮不出现)
+                // 「定位当前播放」:当前曲在**已加载**曲目里的下标(-1=不在已加载部分,钮不出现)。
+                // ⚠ 只按已加载列表判断:无法预知当前曲是否在后续分页里,若按钮无条件显示,
+                // 用户从别的歌单播的曲会触发「翻完整单也找不到」。首页定位钮同理(榜内无当前曲不出现)。
                 val locateIndex = remember(songs, currentMediaId) {
                     songs.indexOfFirst { it.mediaId == currentMediaId }
                 }
                 var locateTick by remember { mutableIntStateOf(0) }
-                // tick 变化执行滚动:曲目 i 在列表里的 index 是 i+1(index 0 是 header)
+                // tick 变化执行滚动:曲目 i 在列表里的 index 是 i+1(index 0 是 header)。
+                // LazyColumn 只组合可见项,目标即使已在 songs 里也必须用 animateScrollToItem 滚过去。
                 LaunchedEffect(locateTick) {
                     if (locateTick > 0 && locateIndex >= 0) {
-                        // 目标超出已加载范围时先连续触发 loadMore 把页拉出来,滚动由 animate 追进
-                        while (locateIndex >= songs.size && hasMore) {
-                            onLoadMore()
-                            kotlinx.coroutines.delay(300)
-                        }
                         listState.animateScrollToItem(
                             (locateIndex + 1).coerceAtMost(listState.layoutInfo.totalItemsCount - 1),
                         )
@@ -305,6 +310,9 @@ fun PlaylistDetailContent(
                                 }
                             },
                             selectActive = selecting,
+                            playlistKey = playlistKey,
+                            sharedTransitionScope = sharedTransitionScope,
+                            animatedVisibilityScope = animatedVisibilityScope,
                         )
                         }
                     }
@@ -422,6 +430,7 @@ fun PlaylistDetailContent(
 
 /** 头部:大方封面 + 右侧元信息/大标题/UP 名;下方「播放(黄)/下载/多选」三胶囊
  *  (2026-10-15 用户改版:随机播放删除,空间让给下载与多选 —— 随机仍可从 ⋮/队列抽屉开)。 */
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 private fun DetailHeader(
     cover: String?,
@@ -433,25 +442,43 @@ private fun DetailHeader(
     onEnterSelect: () -> Unit,
     /** 多选进行中:胶囊高亮 + 文案变「完成」(再点退出)。 */
     selectActive: Boolean = false,
+    playlistKey: String? = null,
+    sharedTransitionScope: SharedTransitionScope? = null,
+    animatedVisibilityScope: AnimatedVisibilityScope? = null,
 ) {
+    val sharedContentState = if (playlistKey != null && sharedTransitionScope != null && animatedVisibilityScope != null) {
+        with(sharedTransitionScope) { rememberSharedContentState("playlist-cover:$playlistKey") }
+    } else null
     Column(
         Modifier
             .fillMaxWidth()
             .padding(start = 20.dp, end = 20.dp, top = 2.dp, bottom = 8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            val coverModifier = Modifier
+                .size(104.dp)
+                .clip(PlaylistCoverShape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .then(
+                    if (sharedTransitionScope != null) {
+                        with(sharedTransitionScope) {
+                            playlistCoverSharedElement(
+                                Modifier,
+                                sharedContentState,
+                                animatedVisibilityScope,
+                            )
+                        }
+                    } else Modifier,
+                )
             Box(
-                modifier = Modifier
-                    .size(104.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                modifier = coverModifier,
                 contentAlignment = Alignment.Center,
             ) {
                 if (cover != null) {
                     AsyncImage(
                         cover,
                         null,
-                        Modifier.size(104.dp).clip(RoundedCornerShape(18.dp)),
+                        Modifier.size(104.dp).clip(PlaylistCoverShape),
                         contentScale = ContentScale.Crop,
                     )
                 } else {

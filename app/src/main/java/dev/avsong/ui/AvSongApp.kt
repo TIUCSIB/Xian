@@ -2,13 +2,18 @@ package dev.avsong.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -40,6 +45,9 @@ import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -90,10 +98,6 @@ import dev.avsong.ui.library.LocalPlaylistContentScreen
 import dev.avsong.ui.library.PlaylistScreen
 import dev.avsong.ui.library.LoginEntryDialog
 import dev.avsong.ui.player.PlayerScreen
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.runtime.remember
 import dev.avsong.ui.common.SongList
 import dev.avsong.ui.common.StateHint
 import dev.avsong.ui.common.ThemedNoticeHost
@@ -106,28 +110,39 @@ object Routes {
     const val SEARCH = "search"
     const val PLAYLIST = "playlist"
     const val MINE = "mine"
-    const val FOLDER = "library/folder/{folderId}?title={title}"
-    const val COLLECTION = "library/collection/{mid}/{seasonId}?title={title}"
-    const val LOCAL_PLAYLIST = "library/local/{playlistId}?title={title}"
+    const val FOLDER = "library/folder/{folderId}?title={title}&cover={cover}"
+    const val COLLECTION = "library/collection/{mid}/{seasonId}?title={title}&cover={cover}"
+    const val LOCAL_PLAYLIST = "library/local/{playlistId}?title={title}&cover={cover}"
     const val DOWNLOADED = "library/downloaded"
     const val PLAY_HISTORY = "library/play-history"
     const val PLAYBACK_SETTINGS = "library/playback-settings"
     const val ABOUT = "library/about"
 
-    fun folder(id: Long, title: String): String =
-        "library/folder/$id?title=${android.net.Uri.encode(title)}"
+    fun folder(id: Long, title: String, cover: String? = null): String =
+        "library/folder/$id?title=${android.net.Uri.encode(title)}" +
+            coverQuery(cover)
 
-    fun collection(mid: Long, seasonId: Long, title: String): String =
-        "library/collection/$mid/$seasonId?title=${android.net.Uri.encode(title)}"
+    fun collection(mid: Long, seasonId: Long, title: String, cover: String? = null): String =
+        "library/collection/$mid/$seasonId?title=${android.net.Uri.encode(title)}" +
+            coverQuery(cover)
 
-    fun localPlaylist(id: Long, title: String): String =
-        "library/local/$id?title=${android.net.Uri.encode(title)}"
+    fun localPlaylist(id: Long, title: String, cover: String? = null): String =
+        "library/local/$id?title=${android.net.Uri.encode(title)}" +
+            coverQuery(cover)
+
+    private fun coverQuery(cover: String?): String =
+        if (cover.isNullOrBlank()) "" else "&cover=${android.net.Uri.encode(cover)}"
 }
 
 /** 顶级 tab 路由 → 对应 tab;非 tab 页(播放/队列/登录/收藏夹内容)返回 null。 */
 private fun routeToTab(route: String?): TopTab? = TopTab.entries.firstOrNull { it.route == route }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private fun isPlaylistDetailRoute(route: String?): Boolean =
+    route?.startsWith("library/folder/") == true ||
+        route?.startsWith("library/collection/") == true ||
+        route?.startsWith("library/local/") == true
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalSharedTransitionApi::class)
 @Composable
 fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
     val state by viewModel.state.collectAsState()
@@ -153,9 +168,15 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
     val playHistory by viewModel.playHistory.collectAsState()
     // 睡眠定时剩余分钟(null=未启用);播放页顶栏图标显示
     val sleepMinutesLeft by viewModel.sleepMinutesLeft.collectAsState()
+    // 设置/登录态/本地歌单统一在此 collect:组合期内绝不能直读 StateFlow.value ——
+    // 那样不会订阅变化,设置改了、歌单增删了对应页面不会重组(lint 亦报错)。
+    val appSettings by app.settingsStore.state.collectAsState()
+    val authState by app.authStore.state.collectAsState()
+    val appLocalPlaylists by viewModel.localPlaylistStore.playlists.collectAsState()
     // 热评展示设置(弹幕/列表/关);数据由 PlayerScreen 点热评键时按需拉取(进页不自动拉)
-    val danmakuSettings by app.settingsStore.state.collectAsState()
-    val speedSettings by app.settingsStore.state.collectAsState()
+    // 同一个 settings 流只需 collect 一次,下面两处别名供原有代码块零改动复用。
+    val danmakuSettings = appSettings
+    val speedSettings = appSettings
 
     // 播放错误 → Snackbar(带重试动作)。
     // 还有下一首时 service 会自愈(自动跳过/等网络恢复),由 PlaybackNotices 提示,
@@ -449,9 +470,10 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             // 迷你条与 tab 栏熔接为一个圆角容器:迷你条出上圆角、tab 出下圆角,
-            // 中缝零间距贴合;二者单独出现时各自保持全圆角。播放页两者都隐藏。
-            val showMini = state.player.currentMediaId != null
-            val showTabs = currentTab != null
+            // 中缝零间距贴合;二者单独出现时各自保持全圆角。播放页两者都隐藏 ——
+            // showPlayerSheet 必须参与判断,否则面板从底部上滑时底栏/迷你条仍在其下沿可见并抢触摸。
+            val showMini = state.player.currentMediaId != null && !showPlayerSheet
+            val showTabs = currentTab != null && !showPlayerSheet
             Column {
                 if (showMini) {
                     MiniPlayerBar(
@@ -487,18 +509,71 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
+            SharedTransitionLayout(Modifier.fillMaxSize()) {
+                val sharedScope = this
             NavHost(
                 navController = navController,
                 startDestination = Routes.HOME,
-                // 页面切换过渡:200ms 淡入 + 12dp 上移,替代硬切(用户 2026-10-14 采纳优化清单)
+                // 页面切换只做轻微缩放与透明度变化,避免统一上下位移带来的模板感。
                 enterTransition = {
-                    fadeIn(tween(200)) + slideInVertically(tween(200)) { it / 12 }
+                    val playlistMotion = initialState.destination.route == Routes.PLAYLIST ||
+                        targetState.destination.route == Routes.PLAYLIST ||
+                        isPlaylistDetailRoute(initialState.destination.route) ||
+                        isPlaylistDetailRoute(targetState.destination.route)
+                    if (playlistMotion) {
+                        fadeIn(tween(420, easing = FastOutSlowInEasing))
+                    } else {
+                        fadeIn(tween(240, easing = FastOutSlowInEasing)) + scaleIn(
+                            initialScale = 0.97f,
+                            animationSpec = tween(240, easing = FastOutSlowInEasing),
+                        )
+                    }
                 },
-                exitTransition = { fadeOut(tween(200)) },
-                popEnterTransition = { fadeIn(tween(200)) + slideInVertically(tween(200)) { it / 12 } },
-                popExitTransition = { fadeOut(tween(200)) + slideOutVertically(tween(200)) { it / 12 } },
+                exitTransition = {
+                    val playlistMotion = initialState.destination.route == Routes.PLAYLIST ||
+                        targetState.destination.route == Routes.PLAYLIST ||
+                        isPlaylistDetailRoute(initialState.destination.route) ||
+                        isPlaylistDetailRoute(targetState.destination.route)
+                    if (playlistMotion) {
+                        fadeOut(tween(420, easing = FastOutSlowInEasing))
+                    } else {
+                        fadeOut(tween(180, easing = FastOutSlowInEasing)) + scaleOut(
+                            targetScale = 1.015f,
+                            animationSpec = tween(180, easing = FastOutSlowInEasing),
+                        )
+                    }
+                },
+                popEnterTransition = {
+                    val playlistMotion = initialState.destination.route == Routes.PLAYLIST ||
+                        targetState.destination.route == Routes.PLAYLIST ||
+                        isPlaylistDetailRoute(initialState.destination.route) ||
+                        isPlaylistDetailRoute(targetState.destination.route)
+                    if (playlistMotion) {
+                        fadeIn(tween(420, easing = FastOutSlowInEasing))
+                    } else {
+                        fadeIn(tween(240, easing = FastOutSlowInEasing)) + scaleIn(
+                            initialScale = 0.97f,
+                            animationSpec = tween(240, easing = FastOutSlowInEasing),
+                        )
+                    }
+                },
+                popExitTransition = {
+                    val playlistMotion = initialState.destination.route == Routes.PLAYLIST ||
+                        targetState.destination.route == Routes.PLAYLIST ||
+                        isPlaylistDetailRoute(initialState.destination.route) ||
+                        isPlaylistDetailRoute(targetState.destination.route)
+                    if (playlistMotion) {
+                        fadeOut(tween(420, easing = FastOutSlowInEasing))
+                    } else {
+                        fadeOut(tween(180, easing = FastOutSlowInEasing)) + scaleOut(
+                            targetScale = 1.015f,
+                            animationSpec = tween(180, easing = FastOutSlowInEasing),
+                        )
+                    }
+                },
             ) {
                 composable(Routes.HOME) {
+
                     HomeScreen(
                         state = state,
                         onPlay = { songs, index -> viewModel.playQueue(songs, index) },
@@ -513,8 +588,8 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                             showFavoritePicker = true
                         },
                         onDownload = { song -> viewModel.downloadSong(appContext, song) },
-                        // 定位当前播放:整榜下标 - 3(列表是整榜 drop(3)),第 4 首落到列表第 0 行
-                        onLocate = { viewModel.locateInHome()?.let { idx -> (idx - 3).coerceAtLeast(0) } },
+                        // 定位当前播放:列表就是整榜,locateInHome 返回的下标可直接用
+                        onLocate = { viewModel.locateInHome() },
                     )
                 }
                 composable(Routes.SEARCH) {
@@ -549,11 +624,11 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                     val localPlaylists by viewModel.localPlaylistStore.playlists.collectAsState()
                     PlaylistScreen(
                         onOpenFolder = { folder ->
-                            navController.navigate(Routes.folder(folder.id, folder.title))
+                            navController.navigate(Routes.folder(folder.id, folder.title, folder.cover))
                         },
                         onOpenCollection = { collection ->
                             navController.navigate(
-                                Routes.collection(collection.mid, collection.seasonId, collection.title),
+                                Routes.collection(collection.mid, collection.seasonId, collection.title, collection.cover),
                             )
                         },
                         onPlayFolder = { folder -> viewModel.playFolderPlaylist(folder.id) },
@@ -571,9 +646,13 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                         onDeleteLocalPlaylist = { pl -> viewModel.deleteLocalPlaylist(pl.id) },
                         onRenameLocalPlaylist = { pl, name -> viewModel.renameLocalPlaylist(pl.id, name) },
                         onOpenLocalPlaylist = { pl ->
-                            navController.navigate(Routes.localPlaylist(pl.id, pl.name))
+                            navController.navigate(
+                                Routes.localPlaylist(pl.id, pl.name, pl.tracks.firstOrNull()?.coverUrl),
+                            )
                         },
                         onPlayLocalPlaylist = { pl -> viewModel.playLocalPlaylist(pl.id) },
+                        sharedTransitionScope = sharedScope,
+                        animatedVisibilityScope = this,
                     )
                 }
                 composable(Routes.MINE) {
@@ -588,13 +667,13 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                 composable(Routes.PLAYBACK_SETTINGS) {
                     // 播放设置子页:五项播放偏好收纳处(「我的」页只留入口行,2026-10-15)
                     dev.avsong.ui.settings.PlaybackSettingsScreen(
-                        quality = speedSettings.let { app.settingsStore.state.value.quality },
+                        quality = appSettings.quality,
                         onQualityChange = { q ->
                             app.settingsStore.setQuality(q)
                             // 当前曲立刻按新档位换源重载(离线曲由 service 静默跳过)
                             viewModel.reloadCurrentForQuality()
                         },
-                        historyLimit = app.settingsStore.state.value.historyLimit,
+                        historyLimit = appSettings.historyLimit,
                         onHistoryChange = { app.settingsStore.setHistoryLimit(it) },
                         playbackSpeed = speedSettings.playbackSpeed,
                         onSpeedChange = { speed ->
@@ -612,7 +691,7 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                                 app.settingsStore.setDanmakuMode(mode)
                             }
                         },
-                        downloadConcurrency = app.settingsStore.state.value.downloadConcurrency,
+                        downloadConcurrency = appSettings.downloadConcurrency,
                         onDownloadConcurrencyChange = { app.settingsStore.setDownloadConcurrency(it) },
                         onBack = { navController.popBackStack() },
                     )
@@ -648,9 +727,13 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                 composable(Routes.FOLDER) { entry ->
                     val folderId = entry.arguments?.getString("folderId")?.toLongOrNull() ?: 0L
                     val title = entry.arguments?.getString("title") ?: "收藏夹"
+                    val heroCover = entry.arguments?.getString("cover")
                     FolderContentScreen(
                         folderId = folderId,
                         folderTitle = title,
+                        heroCover = heroCover,
+                        sharedTransitionScope = sharedScope,
+                        animatedVisibilityScope = this,
                         onBack = { navController.popBackStack() },
                         // 点歌=插到当前曲后立即播,不替换队列(与搜索页一致);播放全部/随机播放仍整队
                         onPlay = { songs, index -> viewModel.playNow(songs[index]) },
@@ -675,10 +758,14 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                     val mid = entry.arguments?.getString("mid")?.toLongOrNull() ?: 0L
                     val seasonId = entry.arguments?.getString("seasonId")?.toLongOrNull() ?: 0L
                     val title = entry.arguments?.getString("title") ?: "合集"
+                    val heroCover = entry.arguments?.getString("cover")
                     CollectionContentScreen(
                         mid = mid,
                         seasonId = seasonId,
                         fallbackTitle = title,
+                        heroCover = heroCover,
+                        sharedTransitionScope = sharedScope,
+                        animatedVisibilityScope = this,
                         onBack = { navController.popBackStack() },
                         // 点歌=插到当前曲后立即播,不替换队列(与搜索页一致);播放全部/随机播放仍整队
                         onPlay = { songs, index -> viewModel.playNow(songs[index]) },
@@ -701,9 +788,13 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                 }
                 composable(Routes.LOCAL_PLAYLIST) { entry ->
                     val playlistId = entry.arguments?.getString("playlistId")?.toLongOrNull() ?: 0L
+                    val heroCover = entry.arguments?.getString("cover")
                     LocalPlaylistContentScreen(
                         playlistId = playlistId,
                         viewModel = viewModel,
+                        heroCover = heroCover,
+                        sharedTransitionScope = sharedScope,
+                        animatedVisibilityScope = this,
                         onBack = { navController.popBackStack() },
                         // 点歌=插到当前曲后立即播,不替换队列(与收藏夹/合集详情一致);播放全部/随机播放仍整队
                         onPlay = { songs, index -> viewModel.playNow(songs[index]) },
@@ -726,10 +817,10 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                 }
             }
         }
+        }
     }
 
         // 播放面板:从底部上滑覆盖(组合内 overlay,输入必然可达;非弹窗窗口)
-        val localPlaylists2 = viewModel.localPlaylistStore.playlists.value
         AnimatedVisibility(
             visible = showPlayerSheet,
             enter = slideInVertically(initialOffsetY = { it }),
@@ -760,18 +851,19 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                     onPrevious = viewModel::previous,
                     onPreviousItem = viewModel::previousItem,
                     onSeek = viewModel::seekTo,
-                    danmakuEnabled = app.settingsStore.state.value.danmakuEnabled,
+                    onLyricSeek = viewModel::seekToAndPlay,
+                    danmakuEnabled = appSettings.danmakuEnabled,
                     danmakuMode = danmakuSettings.danmakuMode,
                     positionProvider = viewModel::currentPosition,
                     onLyricReplaced = { lines -> viewModel.replaceLyric(state.player.currentMediaId ?: "", lines) },
                     onAdjustLyric = viewModel::adjustLyricOffset,
                     lyricRepository = viewModel.lyricRepository,
-                    getCsrf = { app.authStore.state.value.biliJct },
+                    getCsrf = { authState.biliJct },
                     onSimilarSongs = if (state.player.currentMediaId != null) viewModel::playRelated else null,
                     onToggleVideo = if (state.player.currentMediaId != null) viewModel::toggleVideo else null,
                     onVideoSurfaceChanged = { surface -> app.playerController.setVideoSurface(surface) },
                     // 播放页爱心的本地歌单区:快照直接用当前播放曲的 PlayerState 字段拼
-                    localPlaylists = localPlaylists2,
+                    localPlaylists = appLocalPlaylists,
                     localPlaylistsState = viewModel.localPlaylistStore.playlists,
                     onUnfavoriteAll = {
                         state.player.currentMediaId?.let { viewModel.unfavoriteEverywhere(it) }

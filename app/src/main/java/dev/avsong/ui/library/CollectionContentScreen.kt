@@ -1,5 +1,8 @@
 package dev.avsong.ui.library
 
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -20,11 +23,15 @@ import dev.avsong.ui.rememberCollectionContentViewModel
  * 头部数据用合集 meta 的真实封面/标题/UP/总数,UP 名可能拿不到(新版大 mid 的 card 接口不返回),
  * 空串时不渲染该行。
  */
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun CollectionContentScreen(
     mid: Long,
     seasonId: Long,
     fallbackTitle: String,
+    heroCover: String? = null,
+    sharedTransitionScope: SharedTransitionScope? = null,
+    animatedVisibilityScope: AnimatedVisibilityScope? = null,
     onBack: () -> Unit,
     onPlay: (List<Song>, Int) -> Unit,
     /** 头部「播放」= 整队替换:把已加载部分整队入列并起播(不走 playNow 插播)。 */
@@ -56,7 +63,7 @@ fun CollectionContentScreen(
         title = displayTitle,
         metaLine = if (state.total > 0) "合集 · 共 ${state.total} 个视频" else "合集",
         subtitle = listOf(state.upperName, state.intro).filter { it.isNotBlank() }.joinToString(" · "),
-        cover = state.cover ?: state.songs.firstOrNull()?.coverUrl,
+        cover = heroCover ?: state.cover ?: state.songs.firstOrNull()?.coverUrl,
         songs = state.songs,
         loading = state.loading,
         error = state.error,
@@ -109,6 +116,9 @@ fun CollectionContentScreen(
             "下载全部(已加载 " + state.songs.size.toString() + " 首)" to { onDownloadAll(state.songs) },
             "取消订阅" to { showUnsubConfirm = true },
         ),
+        playlistKey = "collection:$mid:$seasonId",
+        sharedTransitionScope = sharedTransitionScope,
+        animatedVisibilityScope = animatedVisibilityScope,
     )
 
     if (showUnsubConfirm) {
@@ -133,7 +143,10 @@ fun CollectionContentScreen(
         BatchFavoriteDialog(
             favRepo = vm.favRepo,
             songCount = songs.size,
-            onConfirm = { folderIds -> onFavoriteBatch(songs, folderIds) },
+            onConfirm = { folderIds ->
+                showBatchFav = null // 先关弹窗再执行批量收藏,否则确认后弹窗仍停留
+                onFavoriteBatch(songs, folderIds)
+            },
             onDismiss = { showBatchFav = null },
         )
     }

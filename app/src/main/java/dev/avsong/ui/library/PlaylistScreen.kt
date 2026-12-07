@@ -1,5 +1,8 @@
 package dev.avsong.ui.library
 
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,20 +22,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -61,16 +61,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import coil3.compose.AsyncImage
 import dev.avsong.data.FavoriteRepository
 import dev.avsong.player.PlayerState
 import dev.avsong.ui.common.PlayingEqualizer
-import dev.avsong.ui.common.SkeletonPlaylistRows
+import dev.avsong.ui.common.PLAYLIST_COVER_ASPECT_RATIO
+import dev.avsong.ui.common.SkeletonPlaylistGrid
 import dev.avsong.data.SavedCollection
 import dev.avsong.ui.common.FlatRefreshIndicator
 import dev.avsong.ui.login.LoginUiState
@@ -79,13 +82,11 @@ import dev.avsong.ui.rememberLoginViewModel
 import kotlinx.coroutines.launch
 
 /**
- * 「歌单」tab(底部导航第三项):歌单中心 = UP 主合集(本地订阅)+ B 站收藏夹。
- * 版式(用户 2026-10-11 指定):两列网格卡片 —— 正方形封面,左上角数字徽标,
- * 封面右下角播放钮(直接播整个歌单),封面下方一行歌单名(上方图片下方标题)。
- * ⚠ B 站收藏夹/合集的列表接口没有播放数字段,徽标放的是歌单项数(media_count/total)。
+ * 「歌单」tab(底部导航第三项):网络/本地歌单封面画廊。
+ * 两列竖版封面墙:只保留封面与右下角播放控件,详情和管理动作由点击/长按承载。
  * 播放队列不在此页(只留迷你条/播放页抽屉)。
  */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalSharedTransitionApi::class)
 @Composable
 fun PlaylistScreen(
     onOpenFolder: (FavoriteRepository.Folder) -> Unit,
@@ -104,6 +105,8 @@ fun PlaylistScreen(
     onRenameLocalPlaylist: (dev.avsong.data.LocalPlaylist, String) -> Unit = { _, _ -> },
     onOpenLocalPlaylist: (dev.avsong.data.LocalPlaylist) -> Unit = {},
     onPlayLocalPlaylist: (dev.avsong.data.LocalPlaylist) -> Unit = {},
+    sharedTransitionScope: SharedTransitionScope? = null,
+    animatedVisibilityScope: AnimatedVisibilityScope? = null,
 ) {
     val vm = rememberLibraryViewModel()
     val state by vm.state.collectAsState()
@@ -115,8 +118,7 @@ fun PlaylistScreen(
     var showAddCollection by remember { mutableStateOf(false) }
     // 长按菜单选中的动作 → 确认弹窗(破坏性操作不直接执行)
     var pendingDelete by remember { mutableStateOf<FavoriteRepository.Folder?>(null) }
-    // 两级 tab(2026-10-15 用户定版,参考设计图):0=网络歌单(合集+收藏夹) 1=本地歌单;
-    // 网络歌单内再按分区标题分组(合集/我创建的/收藏的),内容一律列表行样式
+    // 网络歌单保留合集/收藏夹分区,本地歌单独立一个 tab。
     var tab by remember { mutableStateOf(0) }
     // 本地歌单:新建对话框 / 待删除(确认)/ 待重命名(输入)
     var showCreateLocal by remember { mutableStateOf(false) }
@@ -159,19 +161,30 @@ fun PlaylistScreen(
                         .padding(horizontal = 20.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(20.dp), modifier = Modifier.weight(1f)) {
-                        listOf("网络歌单" to 0, "本地歌单" to 1).forEach { (label, i) ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        listOf(
+                            Pair(Icons.Outlined.Cloud to Icons.Filled.Cloud, "网络歌单" to 0),
+                            Pair(Icons.Outlined.Folder to Icons.Filled.Folder, "本地歌单" to 1),
+                        ).forEach { (icons, tabInfo) ->
+                            val (outlined, filled) = icons
+                            val (description, i) = tabInfo
                             val active = tab == i
-                            Text(
-                                label,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                color = if (active) MaterialTheme.colorScheme.primary
+                            Icon(
+                                if (active) filled else outlined,
+                                contentDescription = description,
+                                tint = if (active) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable(indication = null, interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }) { tab = i }
-                                    .padding(vertical = 6.dp),
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(
+                                        indication = null,
+                                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                                    ) { tab = i }
+                                    .padding(4.dp),
                             )
                         }
                     }
@@ -205,28 +218,33 @@ fun PlaylistScreen(
                         }
                     }
                 }
-                LazyColumn(
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = 8.dp, bottom = 120.dp),
+                    contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 120.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     if (tab == 1) {
                         // ---- 本地歌单(tab 自带名字,不再重复标题行;右上 + = 新建) ----
                         if (localPlaylists.isEmpty()) {
-                            item {
-                                Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
+                                Box(Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
                                     Text("还没有本地歌单,点右上 + 新建", color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                         }
                         items(localPlaylists, key = { "local-${it.id}" }) { pl ->
-                            PlaylistRow(
-                                title = pl.name,
-                                subtitle = "${pl.tracks.size} 首",
+                            PlaylistCard(
                                 cover = pl.tracks.firstOrNull()?.coverUrl,
+                                playlistKey = "local:${pl.id}",
                                 isCurrent = playingId == "local:${pl.id}",
                                 isPlaying = player.isPlaying,
-                                onClick = { onOpenLocalPlaylist(pl) },
+                                onOpen = { onOpenLocalPlaylist(pl) },
+                                onPlay = { onPlayLocalPlaylist(pl) },
                                 onPlayPause = onPlayPause,
+                                sharedTransitionScope = sharedTransitionScope,
+                                animatedVisibilityScope = animatedVisibilityScope,
                                 menuActions = listOf(
                                     "重命名歌单" to { pendingRenameLocal = pl },
                                     "删除歌单" to { pendingDeleteLocal = pl },
@@ -237,7 +255,7 @@ fun PlaylistScreen(
                         // ---- 网络歌单 ----
                         // 未登录:整页居中登录态(不显示任何分区标题/空态,避免半页空)
                         if (!loggedIn && !state.loading) {
-                            item {
+                            item(span = { GridItemSpan(maxLineSpan) }) {
                                 Column(
                                     Modifier.fillMaxWidth().padding(vertical = 64.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -265,10 +283,10 @@ fun PlaylistScreen(
                             val hasNet = allCollections.isNotEmpty() || allFolders.isNotEmpty()
                             // 加载中且什么都没有:骨架
                             if (state.loading && !hasNet) {
-                                item { SkeletonPlaylistRows(rows = 6) }
+                                item(span = { GridItemSpan(maxLineSpan) }) { SkeletonPlaylistGrid(count = 6) }
                             } else if (state.error != null && !hasNet) {
-                                item {
-                                    Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                item(span = { GridItemSpan(maxLineSpan) }) {
+                                    Column(Modifier.fillMaxWidth().padding(vertical = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                         Text(state.error!!, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             TextButton(onClick = vm::refresh) { Text("重试", color = MaterialTheme.colorScheme.primary) }
@@ -281,7 +299,7 @@ fun PlaylistScreen(
                             } else {
                                 // 空态:无任何歌单时,整页提示 + 两个动作入口
                                 if (allCollections.isEmpty() && allFolders.isEmpty() && !state.loading) {
-                                    item {
+                                    item(span = { GridItemSpan(maxLineSpan) }) {
                                         Column(
                                             Modifier.fillMaxWidth().padding(vertical = 64.dp),
                                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -305,33 +323,34 @@ fun PlaylistScreen(
 
                                 // 合集区:只在有内容/出错时显示(空态已整页处理)
                                 if (allCollections.isNotEmpty() || state.collectionError != null) {
-                                    item { SectionHeader("合集 (${allCollections.size})") }
                                     if (state.collectionError != null && !showAddCollection) {
-                                        item {
+                                        item(span = { GridItemSpan(maxLineSpan) }) {
                                             Text(
                                                 state.collectionError!!,
-                                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                                                modifier = Modifier.fillMaxWidth(),
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.error,
                                             )
                                         }
                                     }
                                     if (allCollections.isEmpty()) {
-                                        item {
-                                            Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) {
-                                                Text("还没有合集,点标题行 + 添加(粘贴 UP 主合集链接)", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        item(span = { GridItemSpan(maxLineSpan) }) {
+                                            Box(Modifier.fillMaxWidth().padding(vertical = 48.dp), contentAlignment = Alignment.Center) {
+                                                Text("还没有合集,点右上 + 添加(粘贴 UP 主合集链接)", color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
                                         }
                                     }
                                     items(allCollections, key = { "col-${it.mid}-${it.seasonId}" }) { collection ->
-                                        PlaylistRow(
-                                            title = collection.title,
-                                            subtitle = "${collection.total} 首",
+                                        PlaylistCard(
                                             cover = collection.cover,
+                                            playlistKey = "collection:${collection.mid}:${collection.seasonId}",
                                             isCurrent = playingId == "collection:${collection.seasonId}",
                                             isPlaying = player.isPlaying,
-                                            onClick = { onOpenCollection(collection) },
+                                            onOpen = { onOpenCollection(collection) },
+                                            onPlay = { onPlayCollection(collection) },
                                             onPlayPause = onPlayPause,
+                                            sharedTransitionScope = sharedTransitionScope,
+                                            animatedVisibilityScope = animatedVisibilityScope,
                                             menuActions = listOf("取消订阅" to { pendingUnsub = collection }),
                                         )
                                     }
@@ -339,12 +358,11 @@ fun PlaylistScreen(
 
                                 // 收藏夹区:同规则,空时整块不显示
                                 if (allFolders.isNotEmpty()) {
-                                    item { SectionHeader("收藏夹 (${allFolders.size})") }
                                     if (state.actionError != null) {
-                                        item {
+                                        item(span = { GridItemSpan(maxLineSpan) }) {
                                             Text(
                                                 state.actionError!!,
-                                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                                                modifier = Modifier.fillMaxWidth(),
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.error,
                                             )
@@ -352,15 +370,16 @@ fun PlaylistScreen(
                                     }
                                     itemsIndexed(allFolders, key = { _, f -> "fold-${f.id}" }) { i, folder ->
                                         val mine = i < state.folders.size
-                                        PlaylistRow(
-                                            title = folder.title,
-                                            subtitle = "${folder.mediaCount} 首",
+                                        PlaylistCard(
                                             cover = folder.cover,
-                                            isPrivate = folder.isPrivate,
+                                            playlistKey = "folder:${folder.id}",
                                             isCurrent = playingId == "folder:${folder.id}",
                                             isPlaying = player.isPlaying,
-                                            onClick = { onOpenFolder(folder) },
+                                            onOpen = { onOpenFolder(folder) },
+                                            onPlay = { onPlayFolder(folder) },
                                             onPlayPause = onPlayPause,
+                                            sharedTransitionScope = sharedTransitionScope,
+                                            animatedVisibilityScope = animatedVisibilityScope,
                                             menuActions = if (mine) {
                                                 listOf("删除收藏夹" to { pendingDelete = folder })
                                             } else {
@@ -476,143 +495,132 @@ fun PlaylistScreen(
     }
 }
 
-/** 分区标题(合集/收藏夹):与顶部 tabs 左边距一致(20dp),不带行尾动作(动作收敛到右上 +)。 */
+/** 封面负责展示,整卡进详情;播放键单独消费点击,长按菜单锚在当前卡片上。 */
+@OptIn(ExperimentalFoundationApi::class, ExperimentalSharedTransitionApi::class)
 @Composable
-private fun SectionHeader(text: String) {
-    Text(
-        text,
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(start = 20.dp, top = 10.dp, bottom = 4.dp),
-    )
-}
-
-/** 歌单列表行(2026-10-15 用户定版,参考设计图):64dp 方图 + 标题 + 副标题「N 首」+ 右 chevron。
- * 正在播本歌单时 chevron 位换音波条(播放中)/播放三角(暂停),点击=暂停/续播;
- * 行尾「>」= 进入详情;长按行弹 [menuActions]。 */
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun PlaylistRow(
-    title: String,
-    subtitle: String,
+private fun PlaylistCard(
     cover: String?,
-    isPrivate: Boolean = false,
+    playlistKey: String,
     isCurrent: Boolean = false,
     isPlaying: Boolean = false,
-    onClick: () -> Unit,
+    onOpen: () -> Unit,
+    onPlay: () -> Unit,
     onPlayPause: () -> Unit,
+    sharedTransitionScope: SharedTransitionScope? = null,
+    animatedVisibilityScope: AnimatedVisibilityScope? = null,
     menuActions: List<Pair<String, () -> Unit>> = emptyList(),
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
-    Row(
-        modifier = Modifier
+    val (rotation, offsetX, offsetY) = remember(playlistKey) {
+        dev.avsong.ui.common.playlistBookPose(playlistKey.hashCode().ushr(1))
+    }
+    val sharedContentState = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+        with(sharedTransitionScope) { rememberSharedContentState("playlist-cover:$playlistKey") }
+    } else {
+        null
+    }
+    Box(
+        Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = { if (menuActions.isNotEmpty()) menuExpanded = true },
-            )
-            .padding(horizontal = 4.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .graphicsLayer {
+                rotationZ = rotation
+                translationX = offsetX.dp.toPx()
+                translationY = offsetY.dp.toPx()
+            }
+            .zIndex(1f),
     ) {
-        Box(
+        Column(
             modifier = Modifier
-                .size(56.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant),
-            contentAlignment = Alignment.Center,
+                .fillMaxWidth()
+                .combinedClickable(
+                    indication = null,
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                    onClick = onOpen,
+                    onLongClick = if (menuActions.isNotEmpty()) ({ menuExpanded = true }) else null,
+                ),
         ) {
-            if (cover != null) {
-                AsyncImage(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            } else {
-                Icon(
-                    Icons.Rounded.MusicNote,
-                    null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(26.dp),
+            val coverModifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(PLAYLIST_COVER_ASPECT_RATIO)
+                .clip(PlaylistCoverShape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .then(
+                    if (sharedTransitionScope != null) {
+                        with(sharedTransitionScope) {
+                            playlistCoverSharedElement(
+                                Modifier,
+                                sharedContentState,
+                                animatedVisibilityScope,
+                            )
+                        }
+                    } else Modifier,
                 )
-            }
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (isPrivate) {
+            Box(modifier = coverModifier) {
+                // 图像加载失败时也保留兜底图标,不留下没有含义的灰块。
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Icon(
-                        Icons.Filled.Lock,
-                        contentDescription = "私密",
-                        modifier = Modifier.size(13.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.width(4.dp))
-                }
-                Text(
-                    title,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
-                    color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(Modifier.height(2.dp))
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Spacer(Modifier.width(8.dp))
-        // 行尾区:chevron/播放态 + 长按菜单的锚点(DropdownMenu 必须锚在行内 Box 上,
-        // 游离在函数尾部会弹到屏幕左下角——2026-10-16 用户实测)
-        Box {
-        if (isCurrent) {
-            // 正在播本歌单:chevron 位换播放态控件(音波条=播放中,三角=暂停;点击=暂停/续播)
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .clickable(
-                        indication = null,
-                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
-                        onClick = onPlayPause,
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (isPlaying) {
-                    PlayingEqualizer(Modifier.size(width = 18.dp, height = 14.dp))
-                } else {
-                    Icon(
-                        Icons.Rounded.PlayArrow,
-                        contentDescription = "继续播放",
+                        Icons.Filled.Folder,
+                        contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(40.dp),
+                    )
+                }
+                if (!cover.isNullOrBlank()) {
+                    AsyncImage(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                }
+                // 项目允许的封面底部黑纱例外:白色播放键在亮色封面上也能看清。
+                Box(
+                    Modifier.matchParentSize().background(
+                        Brush.verticalGradient(
+                            0.5f to Color.Transparent,
+                            1f to Color.Black.copy(alpha = 0.6f),
+                        ),
+                    ),
+                )
+                val playLabel = if (isCurrent && isPlaying) "暂停播放" else if (isCurrent) "继续播放" else "播放整个歌单"
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                        .size(48.dp)
+                        .semantics { contentDescription = playLabel }
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                            // 当前歌单暂停时只续播,重新加载整单会把进度归零。
+                            onClick = if (isCurrent) onPlayPause else onPlay,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isCurrent && isPlaying) {
+                        PlayingEqualizer(Modifier.size(width = 24.dp, height = 18.dp), onArtwork = true)
+                    } else {
+                        Icon(
+                            Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(32.dp),
+                        )
+                    }
+                }
+            }
+        }
+        // Popup 和卡片共用 Box 锚点,删除/取消订阅仍由调用方弹确认框。
+        if (menuActions.isNotEmpty()) {
+            DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                menuActions.forEach { (label, action) ->
+                    DropdownMenuItem(
+                        text = { Text(label) },
+                        onClick = {
+                            menuExpanded = false
+                            action()
+                        },
                     )
                 }
             }
-        } else {
-            Icon(
-                Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                contentDescription = "查看歌单详情",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(22.dp),
-            )
-        }
-        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-            menuActions.forEach { (label, action) ->
-                DropdownMenuItem(
-                    text = { Text(label) },
-                    onClick = {
-                        menuExpanded = false
-                        action()
-                    },
-                )
-            }
-        }
         }
     }
 }
-
 
 /**
  * 新建本地歌单对话框:只要一个名称(简介/公开开关是 B 站概念,本地不需要)。

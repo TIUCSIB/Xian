@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -52,6 +53,9 @@ class PlaybackPersistenceStore(context: Context) {
     suspend fun load(): Snapshot = try {
         val raw = datastore.data.first()[KEY] ?: return Snapshot()
         json.decodeFromString(Snapshot.serializer(), raw)
+    } catch (e: CancellationException) {
+        // 取消必须向上传播,不能当成坏快照吞掉(否则服务销毁时的取消会被伪装成空快照)。
+        throw e
     } catch (e: Exception) {
         Snapshot()
     }

@@ -1,5 +1,8 @@
 package dev.avsong.ui.library
 
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -19,10 +22,14 @@ import dev.avsong.ui.rememberFolderContentViewModel
  * 头部封面没有现成字段(B 站接口不回),用第一首的封面兜底 ——
  * B 站网页上收藏夹缩略图本来就是首视频封面,视觉一致。
  */
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun FolderContentScreen(
     folderId: Long,
     folderTitle: String,
+    heroCover: String? = null,
+    sharedTransitionScope: SharedTransitionScope? = null,
+    animatedVisibilityScope: AnimatedVisibilityScope? = null,
     onBack: () -> Unit,
     onPlay: (List<Song>, Int) -> Unit,
     /** 头部「播放」= 整队替换:把已加载部分整队入列并起播(不走 playNow 插播)。 */
@@ -52,7 +59,7 @@ fun FolderContentScreen(
         title = folderTitle,
         metaLine = "收藏夹 · ${state.songs.size} 首",
         subtitle = state.intro,
-        cover = state.songs.firstOrNull()?.coverUrl,
+        cover = heroCover ?: state.songs.firstOrNull()?.coverUrl,
         songs = state.songs,
         loading = state.loading,
         error = state.error,
@@ -99,6 +106,9 @@ fun FolderContentScreen(
             "下载全部(已加载 " + state.songs.size.toString() + " 首)" to { onDownloadAll(state.songs) },
             "删除收藏夹" to { showDeleteConfirm = true },
         ),
+        playlistKey = "folder:$folderId",
+        sharedTransitionScope = sharedTransitionScope,
+        animatedVisibilityScope = animatedVisibilityScope,
     )
 
     // 删除确认:B 站远端删除不可撤销,必须模态确认
@@ -134,7 +144,10 @@ fun FolderContentScreen(
         BatchFavoriteDialog(
             favRepo = vm.favRepo,
             songCount = songs.size,
-            onConfirm = { folderIds -> onFavoriteBatch(songs, folderIds) },
+            onConfirm = { folderIds ->
+                showBatchFav = null // 先关弹窗再执行批量收藏,否则确认后弹窗仍停留
+                onFavoriteBatch(songs, folderIds)
+            },
             onDismiss = { showBatchFav = null },
         )
     }
