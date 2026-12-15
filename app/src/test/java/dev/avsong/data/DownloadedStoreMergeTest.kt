@@ -17,7 +17,7 @@ class DownloadedStoreMergeTest {
     @Test
     fun `并发多首下载各自入列不互相覆盖`() {
         val initial = listOf(track("BV1", "old"))
-        // 模拟两首歌并发完成:各自基于 initial 合并,最终列表必须同时含两首
+        // 模拟两首歌并发完成:逐首叠加合并,最终列表必须同时含两首
         val afterA = mergeDownloadedTracks(initial, listOf(track("BVA")))
         val afterB = mergeDownloadedTracks(afterA, listOf(track("BVB")))
         assertEquals(setOf("BVA", "BVB", "BV1"), afterB.map { it.bvid }.toSet())

@@ -41,7 +41,6 @@ import dev.avsong.ui.common.StateHint
  * 行沿弧线排布——正中那行摆正高亮、越靠边越倾斜越淡,点歌自动居中,
  * 见 [WheelSongList]。下拉刷新;右下角「定位当前播放」圆钮把当前曲滚到正中。
  *
- * 旧的黄色精选轮播 + 榜单列表两段式版式已移除(2026-12-06 改版)。
  * 五源切换已从 UI 摘除(VM 里的 HomeSource 机制保留,当前恒为 RANKING)。
  */
 @Composable
@@ -73,7 +72,7 @@ fun HomeScreen(
         ) {
             val pullState = rememberPullToRefreshState()
             PullToRefreshBox(
-                // 已有内容时下拉才显示转圈;首次加载的空白交给 LoadingHint,避免两个加载态打架
+                // 已有内容时下拉才显示转圈;首次加载的空白交给 SkeletonList 骨架屏,避免两个加载态打架
                 isRefreshing = state.homeLoading && state.homeSongs.isNotEmpty(),
                 onRefresh = onRefresh,
                 state = pullState,

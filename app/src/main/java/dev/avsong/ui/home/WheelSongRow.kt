@@ -56,7 +56,6 @@ import kotlin.math.abs
 /** 行高:固定值,行内内容不换行,高度稳定——吸附与弧形计算都按它量。 */
 internal val WHEEL_ROW_H = 76.dp
 
-/** 圆封面直径。 */
 private val COVER = 56.dp
 
 /** 焦点行胶囊:圆角半径 + 内边距(胶囊包住「文字 + 播放键」,上下左右各留一圈)。 */
@@ -107,7 +106,6 @@ internal fun WheelSongRow(
         val info = listState.layoutInfo
         val d = centerDelta(info, index) ?: return 0f
         val pivot = pivotOf(info)
-        // 上半区:弧心到视口顶;下半区:弧心到视口底
         val span = if (d < 0f) pivot - info.viewportStartOffset else info.viewportEndOffset - pivot
         return if (span > 0f) (d / span).coerceIn(-1f, 1f) else 0f
     }
@@ -178,10 +176,8 @@ internal fun WheelSongRow(
 
         Spacer(Modifier.width(16.dp))
 
-        // 内层:文字 + 播放键。绕左缘中点(紧挨封面)侧倾,**右端朝视口中线聚拢**——
-        // 像时钟指针指向圆心:上方行左低右高 ↗、下方行左高右低 ↘,正中行完全摆正
-        // (参考图实测 drift:上方 +10/+41,下方 −18/−47,幅度随距离增大)。
-        // 封面不在这层里,始终保持正圆。
+        // 内层:文字 + 播放键。绕左缘中点(紧挨封面)侧倾,右端朝视口中线聚拢
+        // (像时钟指针指向圆心):上方行右端下沉(左高右低)、下方行右端上抬(左低右高),正中行摆正。
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -192,7 +188,6 @@ internal fun WheelSongRow(
                 }
                 // 焦点行的圆角胶囊底:纯绘制层(drawBehind),不占布局、不撑高行
                 .drawBehind {
-                    // 淡出期间也画(alpha 渐变),完全透明后跳过
                     if (focusBgAlpha > 0.01f) {
                         drawRoundRect(
                             color = focusBg,
@@ -224,7 +219,6 @@ internal fun WheelSongRow(
                 }
             }
 
-            // 播放键只在焦点行出现:当前曲 = 暂停/续播,其它曲 = 播放该曲
             if (focused) {
                 Spacer(Modifier.width(8.dp))
                 val playingThis = isCurrent && isPlaying

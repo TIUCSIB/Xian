@@ -197,11 +197,11 @@ app/src/main/java/dev/avsong/
 ### 首页
 
 - **版式 = 整页一个「弧形滚筒」列表**(2026-12-06 用户参考图改版,旧黄色精选轮播 + 榜单两段式已删):`ui/home/WheelSongList.kt`(列表/吸附/焦点行/加载更多)+ `WheelSongRow.kt`(单行)。实现要点:
-  - `LazyColumn` + `contentPadding = 视口半高`,首尾都能滚到正中;
-  - 弧形变换分两层,**封面不在倾斜层里**:外层行只做弧线横移(`translationX = d² × 64dp`,正中行最靠左、越往上下越往右退)+ 淡出(`alpha = 1 − |d| × 0.75`);内层「文字 + 播放键」绕左缘中点 `rotationZ = d × 15°`(上方行左高右低、下方行左低右高,正中行摆正)。⚠ 倾斜挂在整行上会把正圆封面压成椭圆/方角(实测);⚠ 只用 `rotationX` 没有可见的「歪」,必须用 `rotationZ`。变换全在 `graphicsLayer {}` 里读 `listState.layoutInfo` 现算,滚动只重绘不重组(与 `LyricView` 圆柱弧度同一套做法)。
+  - `LazyColumn` 首尾各镜像 `LOOP_MARGIN` 首并回绕(不用 contentPadding),首尾都能滚到正中;
+  - 弧形变换分两层,**封面不在倾斜层里**:外层行只做弧线横移(`translationX = d² × 64dp`,正中行最靠左、越往上下越往右退)+ 淡出(`alpha = 1 − |d| × 0.75`);内层「文字 + 播放键」绕左缘中点 `rotationZ = −d × 15°`(上方行左高右低、下方行左低右高,正中行摆正)。⚠ 倾斜挂在整行上会把正圆封面压成椭圆/方角(实测);⚠ 只用 `rotationX` 没有可见的「歪」,必须用 `rotationZ`。变换全在 `graphicsLayer {}` 里读 `listState.layoutInfo` 现算,滚动只重绘不重组(与 `LyricView` 圆柱弧度同一套做法)。
   - **吸附**:松手后把离中线最近的行 `animateScrollBy` 到正中。⚠ 目标行必须在补齐循环**外**锁定一次——每轮重选「最近行」时两行几乎等距会在相邻行间来回跳,稳定停在两行中间(实测偏 30dp)。别用 `animateScrollToItem`(那是行顶对齐视口上缘)。
   - 焦点行(离中线最近)= 歌名加粗 + 行尾播放键;键的语义:当前曲且在播 → 暂停/续播(`onTogglePlayPause`),否则播放该曲。**点任意行 = 播放该曲**(`onPlay(整榜, index)`,不再有 `drop(3)` 偏移)。长按弹菜单(下一首播放/加入队列/收藏/下载),四项与 `SongRow` 一致。
-  - 首屏第 0 行居中,上方空半屏——`contentPadding = 视口半高` 的必然结果;要填标题条需用户确认。
+  - 首屏第 0 首居中,上方是镜像的榜单末尾几首(不是空白);初始定位逻辑滚到 startIndex 槽位再精修居中。
 - 定位当前播放悬浮钮:榜内无当前曲不出现;`locateInHome` 找不到**静默返回不弹提示**。`onLocate` 现在直接返回整榜下标(无 `-3`);`HomeScreen` 里 `locateRequest` 初值 −1 + 判 `< 0` 跳过,只在点按钮时触发(初值 0 会在每次进首页时白跑一次 `onLocate()`)。
 - 下拉刷新 `PullToRefreshBox`:指示器必须自绘纯色圆(`ui/common/RefreshIndicator.kt`,组件库 Indicator 带 elevation 阴影违反禁阴影);空态必须由可滚动容器承载(静态 Column 不产生 nested scroll,「下拉重试」是摆设)。
 - 五源机制(MainViewModel `HomeSource`/`homeCache`)保留但 UI 已摘除,首页只展示热歌榜;恢复只需 UI 接线。配方 docs §13(⚠ 五源接口 duration 是秒、入状态前 `distinctBy { it.bvid }` 防 LazyColumn 重复 key 崩溃)。热歌榜翻页「新增为 0 即停」,榜单很长(实测滑 140+ 次仍在加载),属数据源特性。
