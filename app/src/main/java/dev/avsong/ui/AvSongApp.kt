@@ -169,12 +169,11 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
     // 睡眠定时剩余分钟(null=未启用);播放页顶栏图标显示
     val sleepMinutesLeft by viewModel.sleepMinutesLeft.collectAsState()
     // 设置/登录态/本地歌单统一在此 collect:组合期内绝不能直读 StateFlow.value ——
-    // 那样不会订阅变化,设置改了、歌单增删了对应页面不会重组(lint 亦报错)。
+    // 那样不会订阅变化,设置改了、歌单增删了对应页面不会重组。
     val appSettings by app.settingsStore.state.collectAsState()
     val authState by app.authStore.state.collectAsState()
     val appLocalPlaylists by viewModel.localPlaylistStore.playlists.collectAsState()
     // 热评展示设置(弹幕/列表/关);数据由 PlayerScreen 点热评键时按需拉取(进页不自动拉)
-    // 同一个 settings 流只需 collect 一次,下面两处别名供原有代码块零改动复用。
     val danmakuSettings = appSettings
     val speedSettings = appSettings
 

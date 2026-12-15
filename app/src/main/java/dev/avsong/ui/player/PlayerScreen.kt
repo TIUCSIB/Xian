@@ -358,7 +358,6 @@ fun PlayerScreen(
         seek(ms)
     }
 
-    // 歌词选句:同步刷新本地 position(暂停态 ticker 不跑,不刷新会显示旧位置)并起播
     fun lyricSeekAndShow(ms: Long) = seekAndShow(ms, onLyricSeek)
 
     // 根节点消费点击:面板是覆盖层,不拦截的话点击会穿透到后面的内容(实测踩过)
@@ -662,7 +661,7 @@ fun PlayerScreen(
             if (showLyric) {
                 if (mvActive && !mvFullscreen) {
                     // 这里用真实 VideoSize 算 aspectRatio,不需要 BoxWithConstraints 的 maxWidth/maxHeight,
-                    // 用普通 Box 避免无谓的子组合开销(lint 亦报 UnusedBoxWithConstraintsScope)。
+                    // 用普通 Box 避免无谓的子组合开销。
                     Box(
                         Modifier.fillMaxWidth().weight(0.62f),
                         contentAlignment = Alignment.Center,

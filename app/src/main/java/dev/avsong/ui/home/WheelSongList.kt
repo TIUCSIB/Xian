@@ -57,7 +57,7 @@ internal const val WHEEL_PIVOT = 0.5f
  */
 internal const val LOOP_MARGIN = 8
 
-/** 弧心的 y 坐标(视口坐标系):所有「离中线多远」的计算都从这里取,别各算各的。 */
+/** 弧心的 y 坐标(视口坐标系):所有「离中线多远」的计算都从这里取。 */
 internal fun pivotOf(info: LazyListLayoutInfo): Float =
     info.viewportStartOffset +
         (info.viewportEndOffset - info.viewportStartOffset) * WHEEL_PIVOT
@@ -68,7 +68,6 @@ internal fun centerDelta(info: LazyListLayoutInfo, index: Int): Float? {
     return item.offset + item.size / 2f - pivotOf(info)
 }
 
-/** 离弧心最近的那一行。 */
 internal fun nearestIndex(info: LazyListLayoutInfo): Int? {
     val pivot = pivotOf(info)
     return info.visibleItemsInfo.minByOrNull { abs(itemCenter(it) - pivot) }?.index
@@ -90,7 +89,6 @@ internal class LoopSlots(private val size: Int) {
     /** 初始滚动位置:让真实第 0 首落在弧心上。 */
     val startIndex: Int get() = LOOP_MARGIN
 
-    /** 槽位 → 真实下标(循环取模)。 */
     fun realIndexOf(slot: Int): Int = ((slot - LOOP_MARGIN) % size + size) % size
 
     /** 真实下标 → 槽位(落在中间那段,不落在镜像区)。 */
@@ -106,7 +104,7 @@ internal class LoopSlots(private val size: Int) {
  * - 松手后把最近行吸附到正中(滚轮/齿轮感)。
  *
  * 与共享的 `ui/common/SongList` 分开实现:那边的 SongRow 没有 modifier 入口,
- * 且 6 个调用方都不要弧形变换。
+ * 且现有调用方都不要弧形变换。
  */
 @Composable
 fun WheelSongList(
@@ -222,7 +220,6 @@ fun WheelSongList(
                         val realSlot = slots.slotOf(slots.realIndexOf(target))
                         if (target != realSlot) {
                             // 保留行在屏幕上的位置,只换成真实段里同一首的槽位。
-                            // 初始居中与此 effect 串行,避免两个吸附互相打断。
                             listState.scrollToItem(
                                 listState.firstVisibleItemIndex + realSlot - target,
                                 listState.firstVisibleItemScrollOffset,

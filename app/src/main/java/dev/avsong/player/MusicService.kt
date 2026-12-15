@@ -66,7 +66,7 @@ class MusicService : MediaSessionService() {
     // 节流:两次保存至少间隔 3s,避免频繁写盘
     private var lastSaveElapsed = 0L
 
-    // 恢复现场进行中:期间 saveSnapshot 不落盘(见 saveSnapshot 注释)。只在主线程读写
+    // 恢复现场进行中:期间 saveSnapshot 不落盘(见 saveSnapshot 注释)。写入方分布在主线程与恢复协程的兜底路径(IO),@Volatile 保证跨线程可见性
     @Volatile private var restoring = false
     private var periodicSaveJob: Job? = null
     private var restoreJob: Job? = null

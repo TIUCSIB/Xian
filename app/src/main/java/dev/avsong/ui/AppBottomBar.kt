@@ -92,8 +92,8 @@ fun AppBottomBar(
                 .clip(shape)
                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 // 四格等宽铺满:图标间距 = 胶囊宽/4,两端留白 = 半格。
-                // 别用 SpaceEvenly——它把两端留白做成间距的一半,图标整体缩向中间,
-                // 360dp 窄屏上两端各空出一大块(用户实测「分布很奇怪」)。
+                // 别退回旧版的 Arrangement.SpaceEvenly:360dp 窄屏上用户实测
+                // 「分布很奇怪」,等宽 weight 格子才均匀。
                 .height(44.dp),
         ) {
             TopTab.entries.forEach { tab ->
