@@ -78,4 +78,22 @@ class LyricParserTest {
         val main = listOf(LyricLine(0, "line0", sub = "已有"))
         assertEquals(main, mergeTranslation(main, emptyList()))
     }
+
+    @Test
+    fun `unescapeHtmlEntities 还原数字与命名实体`() {
+        assertEquals("a\nb", unescapeHtmlEntities("a&#10;b"))
+        assertEquals("it's", unescapeHtmlEntities("it&apos;s"))
+        assertEquals("x & y", unescapeHtmlEntities("x &amp; y"))
+        assertEquals("A", unescapeHtmlEntities("&#x41;"))
+    }
+
+    @Test
+    fun `parseQqLrc 过滤翻译占位行并反转义`() {
+        val raw = "[ti:歌名]\n[00:01.00]第一句&#10;[00:02.00]//\n[00:03.00]Tom&apos;s line"
+        val lines = parseQqLrc(raw)
+        assertEquals(2, lines.size)
+        assertEquals("第一句", lines[0].text)
+        assertEquals(3_000L, lines[1].timeMs)
+        assertEquals("Tom's line", lines[1].text)
+    }
 }

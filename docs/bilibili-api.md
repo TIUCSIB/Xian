@@ -141,15 +141,53 @@ Header 只需桌面 UA + `Referer: https://music.163.com/`。**不要带 B 站 C
 - ⚠ 匹配是"歌名+歌手"模糊搜索,翻唱/纯音乐可能拿错版本;无匹配时回退只搜歌名。
 - 实现:`data/lyric/LyricRepository.kt`(搜索→取词→LRC 解析→缓存);UI 在播放页点封面切换,当前行高亮、点击 seek。
 
-## 10b. 歌词多源(借鉴 BiliTune,2026-10-07 升级)
+## 10b. 歌词多源(2026-12-23 现行)
 
 `LyricRepository.fetch(bvid, title, artist, durationSec)` 源链:
-1. **B 站视频字幕**:`/x/player/v2?bvid=&cid=`(⚠ **非-wbi 版实测可用**,返回 `data.subtitle.subtitles[]` + `data.bgm_info`)→ 选中文轨(`lan` 含 zh)→ 拉 `subtitle_url`(指向 `aisubtitle.hdslb.com`,带 auth_key,需 Referer=视频页)→ 解析 `body[].from/to/content`(秒浮点)→ LyricLine
+1. **网易云多候选**:标题(bgm/《》提取/原/清洗)×歌手(bgm/原/逗号前/空)组合,首个时长差 ≤15s 的命中取词;tlyric 翻译按时间戳合并
+2. **QQ 音乐**:标题/歌手候选查 `search_cp`,时长校验 ±15s,musicu 取词+翻译(§10c)
+3. **lrclib.net**:开源库,响应自带 `syncedLyrics`,时长校验 ±15s
+4. **B 站视频字幕兜底**:`/x/player/v2?bvid=&cid=`(⚠ **非-wbi 版实测可用**,返回 `data.subtitle.subtitles[]` + `data.bgm_info`)→ 选中文轨(`lan` 含 zh)→ 拉 `subtitle_url`(指向 `aisubtitle.hdslb.com`,带 auth_key,需 Referer=视频页)→ 解析 `body[].from/to/content`(秒浮点)→ LyricLine
    - ⚠ **AI 字幕需登录 Cookie**(匿名 subtitles 常为空);BiliHttp 已注入登录态,实测命中
-2. **bgm_info 增强**:`music_title`("发现《XXX》" 清洗取 XXX)、`music_singer` 作为优先搜索词
-3. **网易云多候选**:标题(bgm→原→清洗去【】[]去尾巴)× 歌手(bgm→原→逗号前→空)组合,首个时长差 ≤15s 的命中取词
-- 缓存键改为 bvid(含负缓存);网易云用独立 client 不带 B 站 Cookie。
-- 实测:有 AI 字幕的歌走源1;无字幕自动降级源3,请求链 player/v2→(空)→163 search→lyric 全 200。
+   - ⚠ 第三方库必须排在 B 站字幕前面:B 站 AI 字幕是对视频音轨转写的,带口播的视频会把说话转成歌词
+- **bgm_info 增强**:`music_title`("发现《XXX》"清洗取 XXX)、`music_singer` 作为优先搜索词;候选弹窗的 bgm 补查会同时补网易云与 QQ
+- 缓存键 = bvid(含负缓存);所有第三方源用独立 client(不带 B 站 Cookie)。
+- 换源抽屉/手动搜索并行收集网易云 + QQ + lrclib 候选,B 站字幕作为额外候选。
+- 换源抽屉里网易云/QQ 无 ±15s 严格命中时,末尾追加最接近的候选并标「时长不符 ±Ns」,自动选源不采用超容差候选(避免 MV 错配 Live/DJ 歌词)。
+
+## 10c. QQ 音乐歌词源(2026-12-23 实测)
+
+搜索:
+```
+GET https://c.y.qq.com/soso/fcgi-bin/search_cp
+  ?format=json&p=1&n=5&t=0&aggr=1&cr=1&inCharset=utf8&outCharset=utf-8
+  &w=<UTF-8 URL 编码的 歌名+歌手>
+Header: Referer: https://y.qq.com/ , 桌面 UA
+→ data.song.list[]: songmid / songid / songname / interval(秒) / singer[].name
+```
+- ⚠ `client_search_cp` 会偶发 HTTP 500;`search_cp` 实测稳定。字段是旧版命名(`songmid` 不是 `mid`,`songname` 不是 `name`)。
+- ⚠ 不要用 `songname_hilight`(含 HTML 高亮标签);用纯文本 `songname`。
+- 需要 Unicode 查询按 UTF-8 URL 编码;响应 UTF-8(Content-Type `application/x-javascript;charset=utf-8`),`code==0` 才算成功。
+- 时长用 `interval`(秒)做 ±15s 校验。
+
+取词(带翻译):
+```
+POST https://u.y.qq.com/cgi-bin/musicu.fcg
+Content-Type: application/json ; Referer: https://y.qq.com/
+{
+  "comm": {"ct": 24, "cv": 0},
+  "req": {
+    "module": "music.musichallSong.PlayLyricInfo",
+    "method": "GetPlayLyricInfo",
+    "param": {"songMID": "<mid>", "songID": 123, "format": "json", "qrc": 0, "trans": 1}
+  }
+}
+→ req.data.lyric / req.data.trans 均为 base64(UTF-8);检查 req.code==0 && crypt==0
+```
+- 免登录 Cookie,复用第三方独立 client 即可(Referer y.qq.com)。
+- `lyric`/`trans` base64 解码后反转义 HTML 实体(`&#10;`/`&apos;` 等),再用 LRC 解析器;`trans` 无翻译行是 `//` 占位,合并前过滤掉。
+- 实测(2026-12-23):`Lemon`(米津玄師)`trans` 返回中文翻译;`晴天` 无翻译(trans 为空);`GetPlayLyricInfo` 正常带 trans,旧的 `fcg_query_lyric_new` 端点实测 trans 为空。
+- 失败/空/`crypt!=0` 直接跳过交给下一源;搜索无命中时不要占用后续槽位。
 
 ## 11. 收藏夹(= 歌单)— `/x/v3/fav/*`
 

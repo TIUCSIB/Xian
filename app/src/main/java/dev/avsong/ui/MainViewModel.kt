@@ -81,7 +81,10 @@ data class MainUiState(
 sealed interface LyricUiState {
     data object None : LyricUiState
     data object Loading : LyricUiState
-    /** [offsetMs] = 用户手动校准的整体偏移(正=歌词延后),微调按钮每次 ±500ms。 */
+    /**
+     * [offsetMs] = 用户手动校准的整体偏移(网易云约定:正=歌词提前/+0.5s,负=歌词延后/-0.5s)。
+     * 显示时间戳随之反向增减:offset 越大歌词越早出现。
+     */
     data class Ready(val mediaId: String, val lines: List<LyricLine>, val offsetMs: Long = 0) : LyricUiState
 }
 
@@ -194,19 +197,22 @@ class MainViewModel(
     }
 
     /**
-     * 歌词时间轴整体微调(±0.5s):歌词总比唱快/慢半拍时,用户在换源弹窗手动校准。
-     * 直接改写 Ready.lines 的时间戳(应用层偏移),offsetMs 记录当前偏移供 UI 回显;
-     * 换歌/换源后归零(候选自带偏差由换源前的时长校验兜着)。
+     * 歌词时间轴整体校准到目标偏移(网易云约定:正值=歌词提前/+0.5s,负值=歌词延后/-0.5s)。
+     * offset 增大表示歌词更早出现,所以行时间戳按 (旧 offset - 新 offset) 反向增减。
+     * 必须在 update 内按最新 offsetMs 算增量,避免连续点按/重组之间用旧值重复叠加。
+     * 直接改写 Ready.lines 的时间戳(应用层偏移);换歌/换源后归零。
      */
-    fun adjustLyricOffset(deltaMs: Long) {
-        val cur = _state.value.lyric as? LyricUiState.Ready ?: return
-        val newOffset = (cur.offsetMs + deltaMs).coerceIn(-10_000, 10_000)
-        _state.update {
-            it.copy(
+    fun setLyricOffset(targetOffsetMs: Long) {
+        val clamped = targetOffsetMs.coerceIn(-10_000, 10_000)
+        _state.update { state ->
+            val cur = state.lyric as? LyricUiState.Ready ?: return@update state
+            val timeDelta = cur.offsetMs - clamped
+            if (timeDelta == 0L) return@update state
+            state.copy(
                 lyric = LyricUiState.Ready(
                     mediaId = cur.mediaId,
-                    lines = cur.lines.map { l -> l.copy(timeMs = (l.timeMs + deltaMs).coerceAtLeast(0)) },
-                    offsetMs = newOffset,
+                    lines = cur.lines.map { l -> l.copy(timeMs = (l.timeMs + timeDelta).coerceAtLeast(0)) },
+                    offsetMs = clamped,
                 ),
             )
         }
@@ -793,9 +799,6 @@ class MainViewModel(
 
     suspend fun aidFor(bvid: String): Long =
         aidCache[bvid] ?: favoriteRepository.fetchAid(bvid).also { aidCache[bvid] = it }
-
-    /** 倍速播放(「我的」页设置;PlayerController 转发)。 */
-    fun setPlaybackSpeed(speed: Float) = playerController.setPlaybackSpeed(speed)
 
     fun playPause() = playerController.playPause()
 

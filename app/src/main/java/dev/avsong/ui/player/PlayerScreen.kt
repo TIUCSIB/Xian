@@ -37,7 +37,9 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -45,6 +47,7 @@ import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -86,6 +89,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
@@ -96,6 +100,7 @@ import androidx.compose.foundation.basicMarquee
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
@@ -107,7 +112,9 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import kotlin.math.abs
 import kotlin.math.sin
@@ -116,9 +123,14 @@ import dev.avsong.domain.formatClock
 import dev.avsong.player.PlayerState
 import dev.avsong.ui.LyricUiState
 import dev.avsong.ui.library.FavoritePickerDialog
+import dev.avsong.ui.settings.SettingsStore
+import dev.avsong.ui.settings.speedLabel
 import dev.avsong.ui.common.ThemedNoticeHost
 import kotlinx.coroutines.delay
 import kotlin.math.roundToLong
+
+/** MV 开启后等待视频轨/首帧的最长时间;超时自动切回纯音频(用户要求长时间加载失败自动回退)。 */
+private const val MV_LOAD_TIMEOUT_MS = 10_000L
 
 /**
  * 全屏播放页(参考设计稿):封面铺满整屏 + 半透明黑纱保证可读性,
@@ -162,16 +174,22 @@ fun PlayerScreen(
     positionProvider: () -> Long = { state.positionMs },
     /** 换源应用后回调:把新歌词写回 VM 的 LyricUiState(Repository 缓存已更新)。 */
     onLyricReplaced: (List<dev.avsong.data.lyric.LyricLine>) -> Unit = {},
-    /** 歌词整体微调(±0.5s,换源弹窗底部校准行)。 */
-    onAdjustLyric: (Long) -> Unit = {},
+    /** 歌词整体校准到目标偏移(正值=歌词延后;内联调整面板的滑条/按钮用)。 */
+    onSetLyricOffset: (Long) -> Unit = {},
     /** 换源候选列表/应用:LyricRepository 实例(AvSongApp 从 VM 取传入)。 */
     lyricRepository: dev.avsong.data.lyric.LyricRepository? = null,
     /** 热评点赞要 bili_jct;null/空 = 未登录,点赞钮提示去登录。 */
     getCsrf: () -> String? = { null },
     /** 相似歌曲电台:以当前曲拉相关推荐整队替换起播(空=当前未在播放,不渲染)。 */
     onSimilarSongs: (() -> Unit)? = null,
+    /** 「开启MV功能」设置(默认关):开启后进入播放详情页/切歌时自动为当前曲打开 MV 画面。 */
+    mvEnabled: Boolean = false,
     /** MV 画面开/关:service 侧原位替换当前曲源;结果(true=已开 MV)经 onResult 回传驱动本页画面层。 */
     onToggleVideo: ((onResult: (Boolean) -> Unit) -> Unit)? = null,
+    /** 全局倍速(与播放设置共用;所有歌曲共用同一值)。 */
+    playbackSpeed: Float = 1.0f,
+    /** 设置全局倍速;null 回调=不显示倍速入口。 */
+    onSpeedChange: ((Float) -> Unit)? = null,
     /** 视频 surface 变更(挂画面传 Surface,摘画面传 null;MediaController 透传到服务端渲染)。 */
     onVideoSurfaceChanged: (android.view.Surface?) -> Unit = {},
     /** app 主题是否深色:播放页自身固定深色,关闭时要按 app 主题恢复状态栏图标明暗。 */
@@ -191,6 +209,32 @@ fun PlayerScreen(
     var mvFullscreen by remember { mutableStateOf(false) }
     LaunchedEffect(mvActive, state.currentMediaId) {
         if (!mvActive) mvFullscreen = false
+    }
+    val latestPlayerState by rememberUpdatedState(state)
+    // 「开启MV功能」= 进入播放详情页/切到新曲时自动开 MV(默认关)。
+    // 延迟 600ms 再判定:避开 service toggle「移除+插回」造成的 currentMediaId 瞬时变化,
+    // 避免同一轮切换里误触第二次 toggle;同一首歌失败回退后 keys 不变,不会反复重试。
+    LaunchedEffect(mvEnabled, state.currentMediaId) {
+        val mediaId = state.currentMediaId ?: return@LaunchedEffect
+        if (!mvEnabled) return@LaunchedEffect
+        delay(600)
+        val ps = latestPlayerState
+        if (ps.currentMediaId == mediaId && !ps.isVideo) {
+            onToggleVideo?.invoke { }
+        }
+    }
+    // MV 长时间未出画面(视频轨未配置或持续缓冲):自动回退纯音频,避免卡在「MV 加载中」黑屏。
+    // 错误(取流失败/解码失败)由 service 侧 onPlayerError 直接回退,不等超时。
+    LaunchedEffect(state.isVideo, state.currentMediaId) {
+        if (!state.isVideo) return@LaunchedEffect
+        var waitedMs = 0L
+        while (waitedMs < MV_LOAD_TIMEOUT_MS) {
+            val ps = latestPlayerState
+            if (ps.videoWidth > 0 && !ps.isBuffering) return@LaunchedEffect
+            delay(500)
+            waitedMs += 500
+        }
+        if (latestPlayerState.isVideo) onToggleVideo?.invoke { }
     }
     // 系统栏与屏幕方向:进全屏→隐藏栏+锁横屏;退出/面板销毁→还原(面板是可销毁的覆盖层,onDispose 必须兜底)
     val rootView = androidx.compose.ui.platform.LocalView.current
@@ -222,10 +266,16 @@ fun PlayerScreen(
         controller?.isAppearanceLightStatusBars = false
         onDispose { controller?.isAppearanceLightStatusBars = !appDark }
     }
-    // 歌词换源:候选抽屉(点 ⋮ 菜单「换歌词源」时拉三源候选,拉一次缓存到关闭)
+    // 歌词换源:候选抽屉(点 ⋮ 菜单「换歌词源」时拉各源候选,拉一次缓存到关闭)
     var showLyricPicker by remember { mutableStateOf(false) }
-    // 歌词时间轴校准:独立抽屉(菜单「歌词时间调整」进入)
-    var showLyricTimeSheet by remember { mutableStateOf(false) }
+    // 歌词时间轴校准:歌词态内联调整面板(菜单「歌词时间调整」进入,边听边看实时高亮)
+    var showLyricTimeAdjust by remember { mutableStateOf(false) }
+    // 调整竖条操作反馈(提前/延后/还原)
+    var lyricAdjustNotice by remember { mutableStateOf<String?>(null) }
+    // 歌词调整面板打开时,返回键先退出调整
+    androidx.activity.compose.BackHandler(enabled = showLyricTimeAdjust) { showLyricTimeAdjust = false }
+    // 全局倍速抽屉(菜单「倍速播放」进入;与播放设置共用同一个值,所有歌曲生效)
+    var showSpeedSheet by remember { mutableStateOf(false) }
     // 热评数据:点热评键时按需拉一次(进页不自动拉不自动飘,用户要求)。
     // 固定首页 20 条,不翻页(实测后续页混入大量 0 赞低质评论,「热评」语义不成立,用户拍板)。
     var hotReplies by remember { mutableStateOf<List<dev.avsong.data.ReplyRepository.HotReply>>(emptyList()) }
@@ -558,7 +608,7 @@ fun PlayerScreen(
                         expanded = showMoreMenu,
                         onDismissRequest = { showMoreMenu = false },
                     ) {
-                        // MV 画面开关(激活态前勾):service 端原位替换当前曲源
+                        // MV 画面开关(激活态前勾):service 端原位替换当前曲源(手动随时可用)
                         if (onToggleVideo != null) {
                             DropdownMenuItem(
                                 text = { Text("MV 画面") },
@@ -595,6 +645,34 @@ fun PlayerScreen(
                                     // 不开本地状态:开关结果由 service 写回 item metadata,
                                     // 经 PlayerState.isVideo 回流(否则会与 service 真态漂移)
                                     onToggleVideo { }
+                                },
+                            )
+                        }
+                        // 全局倍速(网易云式逻辑:播放页改速=改全局倍速,所有歌曲共用)
+                        if (onSpeedChange != null && state.currentMediaId != null) {
+                            val customSpeed = playbackSpeed != 1.0f
+                            DropdownMenuItem(
+                                text = { Text("倍速播放") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.Speed,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp),
+                                        tint = if (customSpeed) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                },
+                                trailingIcon = {
+                                    Text(
+                                        speedLabel(playbackSpeed),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (customSpeed) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                },
+                                onClick = {
+                                    showMoreMenu = false
+                                    showSpeedSheet = true
                                 },
                             )
                         }
@@ -647,7 +725,9 @@ fun PlayerScreen(
                                 },
                                 onClick = {
                                     showMoreMenu = false
-                                    showLyricTimeSheet = true
+                                    // 调整歌词必须能看到歌词:直接切到歌词态,边听边看高亮行实时变化
+                                    showLyric = true
+                                    showLyricTimeAdjust = true
                                 },
                             )
                         }
@@ -662,28 +742,49 @@ fun PlayerScreen(
                 if (mvActive && !mvFullscreen) {
                     // 这里用真实 VideoSize 算 aspectRatio,不需要 BoxWithConstraints 的 maxWidth/maxHeight,
                     // 用普通 Box 避免无谓的子组合开销。
+                    val ratio = if (state.videoWidth > 0 && state.videoHeight > 0) {
+                        state.videoWidth.toFloat() / state.videoHeight
+                    } else {
+                        16f / 9f
+                    }
                     Box(
                         Modifier.fillMaxWidth().weight(0.62f),
                         contentAlignment = Alignment.Center,
                     ) {
-                        MvVideoSurface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(
-                                    if (state.videoWidth > 0 && state.videoHeight > 0) {
-                                        state.videoWidth.toFloat() / state.videoHeight
-                                    } else {
-                                        16f / 9f
-                                    },
-                                ),
-                            loading = mvLoading,
-                            onSurfaceCreated = { holder ->
-                                surfaceHolder = holder
-                                onVideoSurfaceChanged(holder.surface)
-                            },
-                            onSurfaceReleased = { onVideoSurfaceChanged(null) },
-                            onToggleFullscreen = { mvFullscreen = true },
-                        )
+                        // 视频条框同时承载画面与热评弹幕覆盖层:MV+歌词同屏时弹幕不再消失,
+                        // 只叠在视频条高度内、不挡下方歌词。视频条高度有限(16:9 全宽约 185dp),
+                        // 用 2 轨避免 3 轨贴在一起;横向破出 Column 的 16dp 内边距贴屏幕边入场/出场。
+                        Box(Modifier.fillMaxWidth().aspectRatio(ratio)) {
+                            MvVideoSurface(
+                                modifier = Modifier.fillMaxSize(),
+                                loading = mvLoading,
+                                onSurfaceCreated = { holder ->
+                                    surfaceHolder = holder
+                                    onVideoSurfaceChanged(holder.surface)
+                                },
+                                onSurfaceReleased = { onVideoSurfaceChanged(null) },
+                                onToggleFullscreen = { mvFullscreen = true },
+                            )
+                            if (showDanmaku && hotReplies.isNotEmpty()) {
+                                ReplyDanmaku(
+                                    replies = hotReplies,
+                                    onLikeReply = ::toggleReplyLike,
+                                    lanes = 2,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .layout { measurable, constraints ->
+                                            val extra = 16.dp.roundToPx()
+                                            val p = measurable.measure(
+                                                constraints.copy(
+                                                    minWidth = constraints.minWidth + extra * 2,
+                                                    maxWidth = constraints.maxWidth + extra * 2,
+                                                ),
+                                            )
+                                            layout(p.width, p.height) { p.place(-extra, 0) }
+                                        },
+                                )
+                            }
+                        }
                     }
                 }
                 Box(
@@ -705,7 +806,7 @@ fun PlayerScreen(
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
-                            ) { showLyric = false },
+                            ) { if (!showLyricTimeAdjust) showLyric = false },
                     )
                 }
             } else {
@@ -713,7 +814,8 @@ fun PlayerScreen(
             // Spacer 与弹幕层各 weight 一半,上部全空着(用户反馈),改为弹幕开着时不放 Spacer。
             // 横向破出 Column 的 16dp 内边距(左右各扩 16dp):弹幕必须贴真正屏幕边缘游入游出,
             // 否则裁剪边界落在半路,字符被「切」在离屏边 16dp 处(用户实测突兀)。
-            // 不消费点击 → 封面点击切歌词/歌词点击 seek 的手势不受影响;歌词态不显示(沉浸阅读)
+            // 不消费点击 → 封面点击切歌词/歌词点击 seek 的手势不受影响;
+            // 纯歌词态(无 MV)不显示(沉浸阅读);MV+歌词同屏时改在上方视频条内叠 2 轨(见 showLyric 分支)
             if (showDanmaku && hotReplies.isNotEmpty()) {
                 ReplyDanmaku(
                     replies = hotReplies,
@@ -934,6 +1036,19 @@ fun PlayerScreen(
             Spacer(Modifier.height(16.dp))
         }
 
+        // 网易云式歌词调整竖条:紧贴屏幕右边缘悬浮,不遮挡/压暗歌词,底部控制仍可用
+        if (showLyricTimeAdjust) {
+            val offsetMs = (lyric as? LyricUiState.Ready)?.offsetMs ?: 0L
+            LyricTimeAdjustStrip(
+                offsetMs = offsetMs,
+                onSetOffset = onSetLyricOffset,
+                onNotice = { lyricAdjustNotice = it },
+                onDone = { showLyricTimeAdjust = false },
+                modifier = Modifier.align(Alignment.CenterEnd).offset(y = (-30).dp),
+            )
+        }
+        ThemedNoticeHost(message = lyricAdjustNotice, onConsumed = { lyricAdjustNotice = null })
+
         // 热评列表抽屉(mode=1):3/4 屏(用户指定),用户名+内容+点赞,可滚动
         if (showReplySheet) {
             ModalBottomSheet(
@@ -1050,7 +1165,7 @@ fun PlayerScreen(
         }
 
         // 换歌词源(抽屉式):⋮ 菜单「换歌词源」进入(低频操作,不再占歌词区常驻位),
-        // 三源候选 + 手动搜索,点选即应用并写缓存
+        // 各源候选(固定顺序)+ 手动搜索,点选即应用并写缓存
         if (showLyricPicker) {
             val bvid = state.currentMediaId ?: ""
             ModalBottomSheet(
@@ -1084,7 +1199,7 @@ fun PlayerScreen(
                         }
                     }
                 }
-                // 拉候选:进抽屉一次性收集三源(每源内部已限个数,总时长可控)
+                // 拉候选:进抽屉一次性收集各源(每源内部已限个数,总时长可控)
                 LaunchedEffect(bvid) {
                     if (candidates == null && bvid.isNotBlank()) {
                         try {
@@ -1205,73 +1320,38 @@ fun PlayerScreen(
             }
         }
 
-        // 歌词时间调整(抽屉式,菜单「歌词时间调整」进入):整体 ±0.5s 校准、连点叠加,
-        // 当前偏移就地回显。与换源分开后,校准时不必再翻候选列表。
-        // 抽屉刻意做矮:M3 默认 dragHandle 上下各 22dp 很占高,换紧凑版(仅 14dp);
-        // 内容间距同步收紧 —— 只有两个按钮,不该铺半屏
-        if (showLyricTimeSheet) {
-            val offsetMs = (lyric as? LyricUiState.Ready)?.offsetMs ?: 0L
+        // 全局倍速(抽屉式,菜单「倍速播放」进入):与「播放设置」里的倍速是同一个值,
+        // 网易云式逻辑——在这里改了其他歌曲也生效
+        if (showSpeedSheet) {
             ModalBottomSheet(
-                onDismissRequest = { showLyricTimeSheet = false },
+                onDismissRequest = { showSpeedSheet = false },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 tonalElevation = 0.dp,
-                dragHandle = {
-                    Box(
-                        Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 2.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            Modifier
-                                .width(32.dp)
-                                .height(4.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)),
-                        )
-                    }
-                },
             ) {
                 Column(
-                    Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 18.dp),
+                    Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 20.dp),
                 ) {
                     Text(
-                        "歌词时间调整",
+                        "倍速播放",
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
                     )
                     Text(
-                        if (offsetMs == 0L) "当前:未校准"
-                        else "当前偏移:${if (offsetMs > 0) "+" else ""}${"%.1f".format(offsetMs / 1000f)}s",
+                        "当前:${speedLabel(playbackSpeed)} · 全局生效(所有歌曲共用)",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Row(
-                        Modifier.fillMaxWidth().padding(top = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        listOf(-500L, 500L).forEach { delta ->
-                            Text(
-                                if (delta < 0) "提前 0.5s" else "延后 0.5s",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 4.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                                    .clickable { onAdjustLyric(delta) }
-                                    .padding(vertical = 12.dp),
-                            )
+                    Spacer(Modifier.height(6.dp))
+                    SettingsStore.SPEED_STEPS.forEach { sp ->
+                        SpeedOptionRow(
+                            label = speedLabel(sp),
+                            selected = sp == playbackSpeed,
+                        ) {
+                            onSpeedChange?.invoke(sp)
+                            showSpeedSheet = false
                         }
                     }
-                    Text(
-                        "歌词比唱得快就「延后」,慢就「提前」",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
                 }
             }
         }
@@ -1356,6 +1436,133 @@ fun PlayerScreen(
  * MV 画面层:SurfaceView + 切源 loading 占位 + 全屏键。
  * Surface 生命周期仍由调用方上报 service(created 挂 / destroyed 摘);全屏键为 null 时不渲染。
  */
+/**
+ * 网易云式歌词调整竖条:紧贴屏幕右边缘,四格 [-0.5s / 还原 / +0.5s / ×]。
+ * 不开底部面板、不压暗歌词;点按直接改偏移,歌词高亮实时跟着动。
+ */
+@Composable
+private fun LyricTimeAdjustStrip(
+    offsetMs: Long,
+    onSetOffset: (Long) -> Unit,
+    onNotice: (String) -> Unit,
+    onDone: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    Column(
+        modifier
+            .width(42.dp)
+            .clip(RoundedCornerShape(topStart = 10.dp, bottomStart = 10.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f)),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        LyricAdjustStripCell(
+            icon = Icons.Rounded.KeyboardArrowUp,
+            label = "-0.5s",
+            onClick = {
+                // 网易云约定:减号 = 歌词延后(数值为负,时间戳变晚)
+                onNotice("歌词延后 0.5 秒")
+                onSetOffset(offsetMs - 500L)
+            },
+        )
+        LyricAdjustStripCell(
+            icon = Icons.Rounded.Refresh,
+            label = "还原",
+            enabled = offsetMs != 0L,
+            tint = if (offsetMs != 0L) primary else Color.White,
+            onClick = {
+                onNotice("歌词时间已还原")
+                onSetOffset(0L)
+            },
+        )
+        LyricAdjustStripCell(
+            icon = Icons.Rounded.KeyboardArrowDown,
+            label = "+0.5s",
+            onClick = {
+                // 加号 = 歌词提前(数值为正,时间戳变早)
+                onNotice("歌词提前 0.5 秒")
+                onSetOffset(offsetMs + 500L)
+            },
+        )
+        LyricAdjustStripCell(
+            icon = Icons.Rounded.Close,
+            label = null,
+            height = 44.dp,
+            onClick = onDone,
+        )
+    }
+}
+
+@Composable
+private fun LyricAdjustStripCell(
+    icon: ImageVector,
+    label: String?,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    tint: Color = Color.White,
+    height: Dp = 54.dp,
+) {
+    val alpha = if (enabled) 1f else 0.35f
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .height(height)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                enabled = enabled,
+                onClick = onClick,
+            )
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            icon,
+            contentDescription = label ?: "关闭歌词调整",
+            modifier = Modifier.size(20.dp),
+            tint = tint.copy(alpha = tint.alpha * alpha),
+        )
+        if (label != null) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                color = tint.copy(alpha = 0.9f * alpha),
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SpeedOptionRow(label: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+        )
+        if (selected) {
+            Icon(
+                Icons.Rounded.Check,
+                contentDescription = "当前",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
 @Composable
 private fun MvVideoSurface(
     modifier: Modifier,
@@ -1459,11 +1666,13 @@ private fun LyricCandidateRow(c: dev.avsong.data.lyric.LyricCandidate, onApply: 
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (c.durationDeltaSec != 0L) {
+        if (c.durationMismatch || c.durationDeltaSec != 0L) {
+            val delta = (if (c.durationDeltaSec > 0) "+" else "") + "${c.durationDeltaSec}s"
             Text(
-                (if (c.durationDeltaSec > 0) "+" else "") + "${c.durationDeltaSec}s",
+                if (c.durationMismatch) "时长不符 $delta" else delta,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (c.durationMismatch) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

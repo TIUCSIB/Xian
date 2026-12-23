@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material3.AlertDialog
@@ -76,6 +77,8 @@ fun PlaybackSettingsScreen(
     onSetSleepTimer: (Int) -> Unit,
     hotReplyMode: Int,
     onHotReplyModeChange: (Int) -> Unit,
+    mvEnabled: Boolean,
+    onMvEnabledChange: (Boolean) -> Unit,
     downloadConcurrency: Int,
     onDownloadConcurrencyChange: (Int) -> Unit,
     onBack: () -> Unit,
@@ -161,13 +164,13 @@ fun PlaybackSettingsScreen(
                 SettingsExpandableItem(
                     icon = Icons.Rounded.Speed,
                     title = "倍速播放",
-                    value = if (playbackSpeed == 1.0f) "常速" else "%.2fx".format(playbackSpeed).removeSuffix("0"),
+                    value = speedLabel(playbackSpeed),
                     expanded = expandedKey == "speed",
                     onToggle = { expandedKey = if (expandedKey == "speed") null else "speed" },
                 ) {
                     SettingsStore.SPEED_STEPS.forEach { sp ->
                         SettingsOptionRow(
-                            label = if (sp == 1.0f) "常速" else "%.2fx".format(sp).removeSuffix("0"),
+                            label = speedLabel(sp),
                             selected = sp == playbackSpeed,
                             onClick = {
                                 onSpeedChange(sp)
@@ -248,6 +251,22 @@ fun PlaybackSettingsScreen(
                     })
                     SettingsOptionRow(label = "关闭", selected = hotReplyMode == -1, onClick = {
                         onHotReplyModeChange(-1)
+                        expandedKey = null
+                    })
+                }
+                SettingsExpandableItem(
+                    icon = Icons.Rounded.SmartDisplay,
+                    title = "开启MV功能",
+                    value = if (mvEnabled) "开启" else "关闭",
+                    expanded = expandedKey == "mv",
+                    onToggle = { expandedKey = if (expandedKey == "mv") null else "mv" },
+                ) {
+                    SettingsOptionRow(label = "开启", selected = mvEnabled, onClick = {
+                        onMvEnabledChange(true)
+                        expandedKey = null
+                    })
+                    SettingsOptionRow(label = "关闭", selected = !mvEnabled, onClick = {
+                        onMvEnabledChange(false)
                         expandedKey = null
                     })
                 }

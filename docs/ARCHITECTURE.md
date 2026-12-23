@@ -1,5 +1,54 @@
 # 架构与设计决策
 
+## 模块地图与数据流
+
+```
+app/src/main/java/dev/avsong/
+├── AvSongApp.kt            # Application:PlayerController 实例 + 各仓库单例
+├── MainActivity.kt         # 单 Activity,请求通知权限,edge-to-edge
+├── domain/                 # Song 模型、SongRepository 接口、分页
+├── data/
+│   ├── BiliConstants.kt    # UA / Referer / host 常量
+│   ├── BiliHttp.kt         # OkHttp 单例:自动注入 UA/Referer/buvid+登录 Cookie
+│   ├── BiliSongRepository.kt  # ★ 核心数据源(object 单例):搜索/榜单/联想/取流/直达
+│   ├── CollectionRepository.kt # UP 合集解析/翻页/追合集合并
+│   ├── FavoriteRepository.kt  # 收藏夹=歌单(读/写,写带 csrf=bili_jct;aid/check 双缓存)
+│   ├── ReplyRepository.kt  # 热评(播放页弹幕数据源)
+│   ├── LocalPlaylistStore.kt # 本地自建歌单(DataStore JSON,纯本地不走 B 站)
+│   ├── PlayHistoryStore.kt # 本地播放历史(DataStore)
+│   ├── SearchHistoryStore.kt # 本地搜索历史(DataStore,去重/上限20)
+│   ├── DownloadedStore.kt  # ★ 已下载元数据(DataStore JSON,自愈剪枝+孤儿扫描)
+│   ├── DownloadManager.kt  # 下载落盘(bvid 前缀文件名,流式写)
+│   ├── FakeSongRepository.kt  # 直链测试音频(回退验证 UI 链路)
+│   ├── auth/               # AuthStore / QrLogin / CookieRefresh(§15)
+│   ├── lyric/LyricRepository.kt # ★ 歌词多源:网易云→QQ音乐→lrclib→B站字幕 + bgm 增强
+│   └── remote/             # DTO(BiliDtos 含 flac/dolby)+ WbiSign(备用)
+├── player/
+│   ├── MusicService.kt     # MediaSessionService + 现场持久化 + 交叉淡入淡出 + MV 合成源/自定义命令
+│   ├── PlayerController.kt # UI↔服务桥:withController {} + PlayerState 流 + 队列操作
+│   ├── PlaybackPersistenceStore.kt # 队列/进度/模式快照(⚠ PersistedItem 带 uri)
+│   ├── BiliDataSources.kt  # ★ bili:// 与 bili-mv:// → ResolvingDataSource:现取直链+CDN换源+file://分发
+│   └── BiliHttpDataSourceFactory.kt  # 带 Referer 的 DefaultHttpDataSource
+└── ui/
+    ├── AvSongApp.kt        # Scaffold + NavHost + 迷你条/底栏熔接 + 播放面板 + 各弹窗接线
+    ├── AppBottomBar.kt     # 底部导航:首页/搜索/歌单/我的(悬浮圆角胶囊,无涟漪)
+    ├── MainViewModel.kt    # 全局 UI 状态 + 播放控制 + 下载/队列提示流
+    ├── ViewModelFactory.kt # remember*ViewModel 系列(Application 依赖注入)
+    ├── MiniPlayerBar.kt    # 迷你条(与底栏熔接;播放键环形进度;封面旋转)
+    ├── common/             # ★ 共享组件:SongList/SongRow/CoverArt/SkeletonList/ThemedNotice/RefreshIndicator
+    ├── theme/              # Theme.kt(双主题 seed 派生)/ ThemeStore / Type.kt(Noto Sans SC)
+    ├── home/  search/  login/
+    ├── library/            # 歌单中心 + 收藏夹/合集/本地歌单详情(共用 PlaylistDetailContent)+ 收藏弹窗
+    ├── history/PlayHistoryScreen.kt # 播放历史独立页
+    ├── downloads/          # 已下载离线曲库
+    ├── settings/           # PlaybackSettingsScreen / SettingsStore / AboutScreen
+    ├── queue/QueueScreen.kt # QueueContent(仅队列抽屉用,无独立队列页)
+    └── player/             # 播放页面板 + LyricView + ReplyDanmaku(热评弹幕)
+```
+
+数据流:`UI → MainViewModel → PlayerController → MediaController ↔ MusicService(ExoPlayer)`;
+播放 URI 是 `bili://<bvid>`,ExoPlayer 打开时回调 `BiliDataSources` resolver → `BiliSongRepository.audioUrlsBlocking()` → view 补 cid → playurl(fnval=4048)取最高音质直链(FLAC>杜比>192K),错误重试时轮换 backupUrl。
+
 ## 技术选型(2026-10 定)
 
 | 层 | 选择 | 理由 |

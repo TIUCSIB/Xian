@@ -17,7 +17,8 @@
 | `passport…/qrcode/generate\|poll` | 扫码登录 | `QrLogin` |
 | `/x/web-interface/nav` | 登录资料 | 同上 |
 | `/x/v3/fav/*`(6 个) | 收藏夹=歌单 | `FavoriteRepository` |
-| 网易云公开接口 | 歌词兜底 | `LyricRepository` |
+| 网易云公开接口 | 歌词多源(第 1 源) | `LyricRepository` |
+| QQ 音乐公开接口(`search_cp` + `musicu`) | 歌词多源(第 2 源,含翻译;配方见 bilibili-api.md §10c) | `LyricRepository` |
 
 ## 二、实测可用 · 未接入
 

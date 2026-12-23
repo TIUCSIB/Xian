@@ -86,7 +86,7 @@ UI (Compose) ── MainViewModel ── PlayerController ── MusicService (M
 - **本地优先**：已下载曲目自动走 `file://`，断网可用；本地歌单纯 DataStore，不依赖网络；
 - **技术栈**：Kotlin 2.2 · Jetpack Compose (Material 3) · Media3/ExoPlayer · OkHttp · kotlinx.serialization。
 
-更多设计细节见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)；B 站接口配方与实测坑见 [`docs/bilibili-api.md`](docs/bilibili-api.md)。
+更多文档：[功能与交互规范](docs/SPEC.md) · [架构与设计](docs/ARCHITECTURE.md) · [实测陷阱](docs/PITFALLS.md) · [B 站接口配方](docs/bilibili-api.md) · [路线图](docs/ROADMAP.md) · [已完成归档](docs/CHANGELOG.md)。
 
 ## 说明
 
