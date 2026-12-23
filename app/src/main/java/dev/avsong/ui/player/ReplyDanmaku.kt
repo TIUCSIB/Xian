@@ -31,17 +31,20 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -50,6 +53,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import dev.avsong.data.ReplyRepository
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
@@ -62,10 +67,10 @@ import kotlin.random.Random
  *
  * 轨道铺满整个上层区域(weight 三等分),不用固定 160dp 居中带(上下留大段空白,用户反馈)。
  *
- * 每轨**严格串行**(同一时刻一条)但节拍**全随机**——⚠ 固定节拍是踩过的坑:
- * 错峰延迟只对首条生效时,三轨周期相同(飘行+间隔),第一轮后必然重新锁成同步,
- * 之后永远三条齐发、纵向等距(用户两次反馈)。所以每条的间隔/速度/纵向位置都抽随机数,
- * 三轨永不重同步,节奏才像 B 站弹幕的错落感。
+ * 轨道调度借鉴 B 站弹幕:同轨允许**多条共存**,新弹幕不再等上一条完全飘出,
+ * 只要上一条的右缘已离开屏幕右缘(留安全间距)就立即发车;每轨固定速度(按屏宽折算基准时长,
+ * 轨间随机微差),按实际 chip 宽度算时长,宽弹幕飘得久但不会追尾窄弹幕。
+ * ⚠ 不能用固定间隔盲目发车(旧版踩过重叠),也不能严格串行(一次最多三条、批次感重,用户反馈)。
  */
 @Composable
 fun ReplyDanmaku(
@@ -73,14 +78,21 @@ fun ReplyDanmaku(
     modifier: Modifier = Modifier,
     /** 详情弹窗内点赞(翻转 action/likeCount 由调用方在数据层做);null=不显示点赞钮。 */
     onLikeReply: ((ReplyRepository.HotReply) -> Unit)? = null,
+    /** 轨道数:封面态铺满上半区用 3 轨;MV+歌词同屏的视频条高度有限,调用方传 2 轨。 */
+    lanes: Int = 3,
 ) {
     if (replies.isEmpty()) return
+    val laneCount = lanes.coerceAtLeast(1)
     // 点中的弹幕(非空时弹详情 Modal 看全文);状态提在根级,chip 与弹窗解耦
     var selectedReply by remember { mutableStateOf<ReplyRepository.HotReply?>(null) }
-    val lanes = 3
-    // 全量热评按序轮流分轨,每轨独立循环播放自己的队列
-    val laneQueues = remember(replies) {
-        List(lanes) { lane -> replies.withIndex().filter { it.index % lanes == lane }.map { it.value } }
+    // 全量热评按序轮流分轨,每轨独立循环播放自己的队列。
+    // 只按 rpid 列表作 key:点赞翻转会生成新 HotReply 对象,若按 replies 引用重建队列,
+    // 正在飘的弹幕和发车节奏会被重置(轨道内用 replies 实时回查最新赞数/状态)。
+    val laneKeys = replies.map { it.rpid }
+    val laneQueues = remember(laneKeys, laneCount) {
+        List(laneCount) { lane ->
+            replies.withIndex().filter { it.index % laneCount == lane }.map { it.value }
+        }
     }
     Column(
         modifier
@@ -92,6 +104,7 @@ fun ReplyDanmaku(
             if (queue.isNotEmpty()) {
                 DanmakuLane(
                     queue = queue,
+                    replies = replies,
                     onReplyClick = { selectedReply = it },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -165,59 +178,129 @@ fun ReplyDanmaku(
     }
 }
 
+/** 一条正在飘的弹幕:宽度由 chip 测量后回填,调度器据此计算同轨下一条的入场时机。 */
+private class ActiveDanmaku(
+    val id: Int,
+    val reply: ReplyRepository.HotReply,
+    val yJitterDp: Int,
+) {
+    val widthPx = mutableIntStateOf(0)
+}
+
 @Composable
 private fun DanmakuLane(
     queue: List<ReplyRepository.HotReply>,
+    replies: List<ReplyRepository.HotReply>,
     onReplyClick: (ReplyRepository.HotReply) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var containerWidth by remember { mutableIntStateOf(0) }
-    var chipWidth by remember { mutableIntStateOf(0) }
-    var index by remember { mutableIntStateOf(0) }
-    // gen 每轮 +1 驱动重启:单条队列时 index 不变、新弹幕宽度可能与上一条恰好相同——
-    // 只按 (宽度, index) 做 key 会漏掉这两种重启,弹幕卡在屏外不再动
-    var gen by remember { mutableIntStateOf(0) }
-    var firstLaunch by remember { mutableStateOf(true) }
-            // 本条的纵向抖动(dp):轨道位置固定等距看着机械(用户反馈),每条在轨内小范围随机偏移;
-            // chip 允许两行后高度变大,幅度收窄 ±6dp 防触邻轨
-    var yJitterDp by remember { mutableIntStateOf(0) }
-    val progress = remember { Animatable(0f) }
+    var nextId by remember { mutableIntStateOf(0) }
+    var index by remember(queue) { mutableIntStateOf(0) }
+    var firstLaunch by remember(queue) { mutableStateOf(true) }
+    val active = remember(queue) { mutableStateListOf<ActiveDanmaku>() }
+    // 每轨固定速度:以「穿过一个屏宽所需基准时长」表达(轨间随机 5.2–6.6s)。
+    // 同轨所有弹幕共用同一速度 → 间距恒定、不会追尾;宽弹幕按 (屏宽+弹幕宽)/速度 自然飘得更久
+    val baseCrossMs = remember(queue) { Random.Default.nextLong(5_200, 6_600) }
+    val density = LocalDensity.current
+    val gapPx = with(density) { 22.dp.roundToPx() }
+    val speedPxPerMs = if (containerWidth > 0) containerWidth / baseCrossMs.toFloat() else 0f
 
-    Box(modifier, contentAlignment = Alignment.CenterStart) {
-        LaunchedEffect(containerWidth, chipWidth, gen) {
-            if (containerWidth == 0 || chipWidth == 0) return@LaunchedEffect
+    Box(
+        modifier
+            .clipToBounds()
+            .onSizeChanged { containerWidth = it.width },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        LaunchedEffect(containerWidth, queue) {
+            if (containerWidth <= 0 || queue.isEmpty()) return@LaunchedEffect
+            active.clear()
             if (firstLaunch) {
                 firstLaunch = false
                 // 首条随机入场(0.2–3.8s):三轨别同时出现
                 delay(Random.Default.nextLong(200, 3_800))
             }
-            yJitterDp = Random.Default.nextInt(-6, 7)
-            progress.snapTo(0f)
-            // 飘行时长微随机(7.5–9.3s):速度一致会强化"机械感"
-            progress.animateTo(1f, tween(durationMillis = (7_500 + Random.Default.nextLong(0, 1_800)).toInt(), easing = LinearEasing))
-            // 条间间隔随机(0.7–3.9s):三轨各自随机漂移,永不重新同步(三条齐发的根因就是固定周期)
-            delay(700 + Random.Default.nextLong(0, 3_200))
-            index = (index + 1) % queue.size
-            gen++
+            val speed = containerWidth / baseCrossMs.toFloat()
+            while (true) {
+                val chip = ActiveDanmaku(
+                    id = nextId++,
+                    reply = queue[index % queue.size],
+                    // 纵向抖动 ±6dp:轨道等距太机械(用户反馈),chip 最多两行,防触邻轨
+                    yJitterDp = Random.Default.nextInt(-6, 7),
+                )
+                active += chip
+                val width = withTimeoutOrNull(2_000L) {
+                    snapshotFlow { chip.widthPx.intValue }.first { it > 0 }
+                }
+                if (width == null) {
+                    active.remove(chip)
+                    continue
+                }
+                // 前一条右缘离开屏幕右缘 + gap 后才发下一条:同轨可多条共存且不重叠。
+                // 不需要等上一条完全飘出左缘(旧版严格串行导致一次最多三条、批次感重)。
+                val clearMs = ((width + gapPx) / speed).toLong()
+                delay((clearMs + Random.Default.nextLong(0, 500)).coerceAtLeast(120))
+                index = (index + 1) % queue.size
+            }
         }
+
+        active.forEach { chip ->
+            val liveReply = replies.firstOrNull { it.rpid == chip.reply.rpid } ?: chip.reply
+            key(chip.id) {
+                DanmakuChipItem(
+                    reply = liveReply,
+                    chip = chip,
+                    containerWidth = containerWidth,
+                    speedPxPerMs = speedPxPerMs,
+                    onReplyClick = onReplyClick,
+                    onFinished = { active.removeAll { it.id == chip.id } },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DanmakuChipItem(
+    reply: ReplyRepository.HotReply,
+    chip: ActiveDanmaku,
+    containerWidth: Int,
+    speedPxPerMs: Float,
+    onReplyClick: (ReplyRepository.HotReply) -> Unit,
+    onFinished: () -> Unit,
+) {
+    var chipWidth by remember { mutableIntStateOf(0) }
+    var travelWidth by remember { mutableIntStateOf(0) }
+    val progress = remember { Animatable(0f) }
+
+    LaunchedEffect(containerWidth, speedPxPerMs) {
+        if (containerWidth <= 0 || speedPxPerMs <= 0f) return@LaunchedEffect
+        val measured = snapshotFlow { chipWidth }.first { it > 0 }
+        travelWidth = measured
+        val durationMs = ((containerWidth + measured) / speedPxPerMs).toInt().coerceAtLeast(1)
+        progress.snapTo(0f)
+        progress.animateTo(1f, tween(durationMs, easing = LinearEasing))
+        onFinished()
+    }
+
+    // 外层占满轨道宽(供轨道 Box 垂直居中),内层按弹幕实际宽度包裹、靠 offset 移动
+    Box(Modifier.fillMaxWidth()) {
         Box(
             Modifier
-                .fillMaxWidth()
-                .onSizeChanged { containerWidth = it.width },
+                .offset {
+                    val w = if (travelWidth > 0) travelWidth else chipWidth
+                    IntOffset(
+                        // progress=0 → 整体在右缘外;progress=1 → 完全出左缘
+                        (containerWidth - progress.value * (containerWidth + w)).roundToInt(),
+                        chip.yJitterDp.dp.roundToPx(),
+                    )
+                }
+                .onSizeChanged {
+                    chipWidth = it.width
+                    chip.widthPx.intValue = it.width
+                },
         ) {
-            Box(
-                Modifier
-                    .offset {
-                        IntOffset(
-                            // progress=0 → 整体在右缘外;progress=1 → 完全出左缘
-                            (containerWidth - progress.value * (containerWidth + chipWidth)).roundToInt(),
-                            yJitterDp.dp.roundToPx(),
-                        )
-                    }
-                    .onSizeChanged { chipWidth = it.width },
-            ) {
-                DanmakuChip(queue[index], onReplyClick)
-            }
+            DanmakuChip(reply, onReplyClick)
         }
     }
 }

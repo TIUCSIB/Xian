@@ -41,8 +41,10 @@ object SettingsStore {
         val danmakuMode: Int = 0,
         /** 播放页热评展示开关(持久化;默认开)。 */
         val danmakuEnabled: Boolean = true,
-        /** 倍速播放(持久化;用户要求放「我的」页设置,是全局偏好而非每首歌的临时态)。 */
+        /** 全局倍速(持久化;网易云式逻辑:播放页和播放设置改的是同一个值,所有歌曲共用)。 */
         val playbackSpeed: Float = 1.0f,
+        /** 「开启MV功能」(持久化;默认关,开启后进入播放页自动打开当前曲 MV)。 */
+        val mvEnabled: Boolean = false,
         /** 下载并发上限(1~3,持久化;默认串行。并发越高越容易撞 B 站限流 -412)。 */
         val downloadConcurrency: Int = 1,
         /** 曲末淡出时长(ms,持久化;0=关闭交叉淡入淡出。默认 6s 与旧硬编码一致)。 */
@@ -68,6 +70,7 @@ object SettingsStore {
     private val KEY_DANMAKU = booleanPreferencesKey("danmaku_enabled")
     private val KEY_DANMAKU_MODE = intPreferencesKey("danmaku_mode")
     private val KEY_SPEED = floatPreferencesKey("playback_speed")
+    private val KEY_MV_ENABLED = booleanPreferencesKey("mv_enabled")
     private val KEY_DOWNLOAD_CONCURRENCY = intPreferencesKey("download_concurrency")
     private val KEY_CROSSFADE = intPreferencesKey("crossfade_ms")
 
@@ -84,6 +87,7 @@ object SettingsStore {
             danmakuEnabled = p[KEY_DANMAKU] ?: true,
             danmakuMode = p[KEY_DANMAKU_MODE] ?: 0,
             playbackSpeed = p[KEY_SPEED]?.takeIf { it > 0f } ?: 1.0f,
+            mvEnabled = p[KEY_MV_ENABLED] ?: false,
             downloadConcurrency = (p[KEY_DOWNLOAD_CONCURRENCY] ?: 1).coerceIn(1, 3),
             crossfadeMs = (p[KEY_CROSSFADE] ?: 6_000).coerceIn(0, 9_000),
         )
@@ -123,10 +127,23 @@ object SettingsStore {
         scope.launch { datastore.edit { it[KEY_CROSSFADE] = v } }
     }
 
-    /** 倍速变更:落盘并即时应用到播放器(播放中也能立刻变速)。 */
-    fun setPlaybackSpeed(speed: Float, apply: (Float) -> Unit) {
+    /** 全局倍速变更(播放设置与播放页共用):落盘;实际应用到播放器由 Application 监听状态流统一处理。 */
+    fun setPlaybackSpeed(speed: Float) {
         _state.update { it.copy(playbackSpeed = speed) }
         scope.launch { datastore.edit { it[KEY_SPEED] = speed } }
-        apply(speed)
     }
+
+    /** 开启/关闭 MV 功能(默认关;开启后进入播放页自动开当前曲 MV)。 */
+    fun setMvEnabled(enabled: Boolean) {
+        _state.update { it.copy(mvEnabled = enabled) }
+        scope.launch { datastore.edit { it[KEY_MV_ENABLED] = enabled } }
+    }
+}
+
+/** 倍速显示文案("常速" / "1.5x" / "1.25x" / "2.0x")。 */
+fun speedLabel(speed: Float): String {
+    if (speed == 1.0f) return "常速"
+    val text = "%.2f".format(speed)
+    val trimmed = if (text.endsWith("0")) text.dropLast(1) else text
+    return "${trimmed}x"
 }

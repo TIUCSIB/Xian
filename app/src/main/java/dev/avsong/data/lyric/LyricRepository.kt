@@ -15,18 +15,26 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.util.Base64
 
 /**
  * 歌词多源:
  * 1. 网易云公开接口:多候选查询(清洗标题 × 歌手变体)+ 时长校验,取第一个靠谱结果
- * 2. lrclib.net(开源歌词库):网易云没有的新歌/独立音乐常有,响应直接带时间轴歌词
- * 3. B 站视频字幕(/x/player/v2 → subtitle_url)兜底 —— 翻唱/搬运两个库都没有时才有
- * 4. bgm_info 元数据(视频自带 BGM 标题/歌手)增强第三方搜索
+ * 2. QQ 音乐公开接口(musicu):search_cp 搜 mid/songid → 歌词+翻译,中文曲库与双语覆盖好
+ * 3. lrclib.net(开源歌词库):网易云/QQ 没有的新歌/独立音乐常有,响应直接带时间轴歌词
+ * 4. B 站视频字幕(/x/player/v2 → subtitle_url)兜底 —— 翻唱/搬运都搜不到时才有
+ * 5. bgm_info 元数据(视频自带 BGM 标题/歌手)增强第三方搜索
  *
- * ⚠ 网易云/lrclib 必须排在 B 站字幕前面(2026-10-13 调整):B 站 AI 字幕是对着**视频音轨**转写的,
+ * 源顺序固定:网易云 → QQ音乐 → lrclib → B站字幕;自动选源与换源候选都按该顺序,
+ * 第三方源要求时长 ±15s 内匹配。
+ *
+ * ⚠ 网易云/QQ/lrclib 必须排在 B 站字幕前面(2026-10-13 调整):B 站 AI 字幕是对着**视频音轨**转写的,
  * 带口播/解说的音乐视频会把「这个大家都知道/但是呢…」这类说话当成歌词(用户实测:Dear D
  * 显示成讲新能源汽车泄压阀)。第三方库有严格时长校验,命中即真歌词;只有都搜不到(翻唱/小众)
  * 才轮到 B 站字幕——它至少时间轴和视频对齐。
@@ -62,6 +70,76 @@ class LyricRepository {
 
     @Serializable
     private data class NeteaseLrc(val lyric: String = "")
+
+    // ---------- QQ 音乐 DTO ----------
+
+    @Serializable
+    private data class QqSearchResponse(
+        val code: Int = -1,
+        val data: QqSearchData? = null,
+    )
+
+    @Serializable
+    private data class QqSearchData(val song: QqSongList? = null)
+
+    @Serializable
+    private data class QqSongList(val list: List<QqSong>? = null)
+
+    @Serializable
+    private data class QqSong(
+        val songmid: String = "",
+        val songid: Long = 0,
+        val songname: String = "",
+        val interval: Long = 0, // 秒
+        val singer: List<QqSinger>? = null,
+    )
+
+    @Serializable
+    private data class QqSinger(val name: String = "")
+
+    @Serializable
+    private data class QqMusicuRequest(
+        val comm: QqComm,
+        val req: QqMusicuReqBody,
+    )
+
+    @Serializable
+    private data class QqComm(val ct: Int, val cv: Int)
+
+    @Serializable
+    private data class QqMusicuReqBody(
+        val module: String,
+        val method: String,
+        val param: QqReqParam,
+    )
+
+    @Serializable
+    private data class QqReqParam(
+        val songMID: String,
+        val songID: Long,
+        val format: String,
+        val qrc: Int,
+        val trans: Int,
+    )
+
+    @Serializable
+    private data class QqMusicuResponse(
+        val code: Int = -1,
+        val req: QqMusicuReq? = null,
+    )
+
+    @Serializable
+    private data class QqMusicuReq(
+        val code: Int = -1,
+        val data: QqLyricData? = null,
+    )
+
+    @Serializable
+    private data class QqLyricData(
+        val lyric: String = "",
+        val trans: String = "",
+        val crypt: Int = 0,
+    )
 
     // ---------- lrclib DTO ----------
 
@@ -105,10 +183,14 @@ class LyricRepository {
 
     /**
      * 手动换源(用户点名「词不对」时自己挑):
-     * 三源**并行**收集候选(网易云多查询/lrclib 多查询/B 站字幕互不依赖,串行要 5-10s,
+     * 多源**并行**收集候选(网易云/QQ 音乐/lrclib 多查询/B 站字幕互不依赖,串行要 5-10s,
      * 并行后压到最慢一路的耗时);每项带来源标签、标题/歌手预览、行数、时长偏差。
-     * [LyricCandidate.lyrics] 在收集时立即取词(网易云取词很快,且 lrclib 响应自带;
+     * [LyricCandidate.lines] 在收集时立即取词(网易云/QQ 取词很快,且 lrclib 响应自带;
      * 只对能取到词的候选填,取不到的跳过不进列表)。
+     *
+     * 网易云/QQ 无 ±15s 内严格命中时,把最接近的一个超容差候选附在列表末尾
+     * (标记 [LyricCandidate.durationMismatch]),仅供手选——自动选源仍只看严格命中,
+     * 避免把 Live/DJ 版歌词错配到 MV。
      */
     suspend fun listCandidates(
         bvid: String,
@@ -117,40 +199,74 @@ class LyricRepository {
         durationSec: Long = 0,
     ): List<LyricCandidate> = withContext(Dispatchers.IO) { coroutineScope {
         val ctxDeferred = async { runCatching { biliContext(bvid) }.getOrNull() }
-        // 网易云与 lrclib 不依赖 ctx(直接用歌名/歌手查询),先行并行;B 站字幕等 ctx
+        // 网易云/QQ 音乐/lrclib 不依赖 ctx(直接用歌名/歌手查询),先行并行;B 站字幕等 ctx
         val neteaseDeferred = async {
             // 逐查询词搜索,词之间也并发(每词内部:search→lyric 串行,取词很轻)
             val queries = buildQueries(title, artist, null, null).take(4)
             val found = mutableListOf<LyricCandidate>()
+            // 超容差的最近候选:仅当本源没有严格命中时用于抽屉末尾兜底
+            val near = mutableListOf<Pair<NeteaseSong, String>>()
             queries.map { q ->
                 async {
                     if (found.size >= 4) return@async
-                    val s = neteaseSearch(q).firstOrNull {
-                        durationSec <= 0 || kotlin.math.abs(it.duration / 1000 - durationSec) <= 15
-                    } ?: return@async
-                    synchronized(found) {
-                        if (found.any { it.remoteId == s.id.toString() } || found.size >= 4) return@synchronized
+                    val results = neteaseSearch(q)
+                    val s = results.firstOrNull {
+                        durationMatches(it.duration / 1000 - durationSec, durationSec)
                     }
-                    val lyric = neteaseLyric(s.id) ?: return@async
-                    val lines = parseLrc(lyric.first)
-                    if (lines.isEmpty()) return@async
-                    val trans = lyric.second
-                    val merged = if (trans != null) mergeTranslation(lines, parseLrc(trans)) else lines
-                    val c = LyricCandidate(
-                        source = "网易云",
-                        remoteId = s.id.toString(),
-                        displayTitle = listOf(s.name, s.artists?.joinToString(",") { it.name })
-                            .filterNotNull().filter { it.isNotBlank() }.joinToString(" / ")
-                            .ifBlank { q },
-                        lines = merged,
-                        durationDeltaSec = (s.duration / 1000 - durationSec),
-                    )
+                    if (s == null) {
+                        results.minByOrNull { kotlin.math.abs(it.duration / 1000 - durationSec) }?.let { pick ->
+                            synchronized(near) {
+                                if (near.none { it.first.id == pick.id }) near += pick to q
+                            }
+                        }
+                        return@async
+                    }
+                    if (synchronized(found) { found.any { it.remoteId == s.id.toString() } || found.size >= 4 }) return@async
+                    val c = neteaseCandidate(s, q, durationSec) ?: return@async
                     synchronized(found) {
                         if (found.none { it.remoteId == c.remoteId } && found.size < 4) found += c
                     }
                 }
             }.joinAll()
-            found
+            val mismatch = if (found.isEmpty()) {
+                near.sortedBy { kotlin.math.abs(it.first.duration / 1000 - durationSec) }
+                    .mapNotNull { (song, q) -> neteaseCandidate(song, q, durationSec, mismatch = true) }
+                    .firstOrNull()
+            } else null
+            SourceCandidates(found, mismatch)
+        }
+        val qqDeferred = async {
+            val queries = buildQueries(title, artist, null, null).take(4)
+            val found = mutableListOf<LyricCandidate>()
+            val near = mutableListOf<Pair<QqSong, String>>()
+            queries.map { q ->
+                async {
+                    if (found.size >= 3) return@async
+                    val results = qqSearch(q)
+                    val song = results.firstOrNull {
+                        durationMatches(it.interval - durationSec, durationSec)
+                    }
+                    if (song == null) {
+                        results.minByOrNull { kotlin.math.abs(it.interval - durationSec) }?.let { pick ->
+                            synchronized(near) {
+                                if (near.none { it.first.songmid == pick.songmid }) near += pick to q
+                            }
+                        }
+                        return@async
+                    }
+                    if (synchronized(found) { found.any { it.remoteId == song.songmid } || found.size >= 3 }) return@async
+                    val c = qqCandidate(song, q, durationSec) ?: return@async
+                    synchronized(found) {
+                        if (found.none { it.remoteId == c.remoteId } && found.size < 3) found += c
+                    }
+                }
+            }.joinAll()
+            val mismatch = if (found.isEmpty()) {
+                near.sortedBy { kotlin.math.abs(it.first.interval - durationSec) }
+                    .mapNotNull { (song, q) -> qqCandidate(song, q, durationSec, mismatch = true) }
+                    .firstOrNull()
+            } else null
+            SourceCandidates(found, mismatch)
         }
         val lrclibDeferred = async {
             val queries = buildQueries(title, artist, null, null).take(4)
@@ -159,14 +275,14 @@ class LyricRepository {
                 async {
                     if (found.size >= 2) return@async
                     for (t in lrclibTracks(q)) {
-                        if (durationSec > 0 && kotlin.math.abs(t.duration.toLong() - durationSec) > 15) continue
+                        if (!durationMatches(t.duration.toLong() - durationSec, durationSec)) continue
                         val lines = t.syncedLyrics?.let { parseLrc(it) }.orEmpty()
                         if (lines.isEmpty()) continue
                         synchronized(found) {
                             if (found.any { it.displayTitle == t.trackName + " / " + t.artistName } || found.size >= 2)
                                 return@synchronized
                             found += LyricCandidate(
-                                source = "lrclib",
+                                source = LyricSources.LRCLIB,
                                 remoteId = "",
                                 displayTitle = t.trackName + " / " + t.artistName,
                                 lines = lines,
@@ -180,50 +296,60 @@ class LyricRepository {
             found
         }
         val ctx = ctxDeferred.await()
-
-        val out = mutableListOf<LyricCandidate>()
-        out += neteaseDeferred.await()
-        out += lrclibDeferred.await()
+        val netease = neteaseDeferred.await()
+        val qq = qqDeferred.await()
+        val lrclib = lrclibDeferred.await()
+        val neteaseStrict = netease.strict.toMutableList()
+        val qqStrict = qq.strict.toMutableList()
         // bgm 增强词补查:并行阶段不带 ctx(不等它),ctx 回来后若 bgm 歌名还没出现在
         // 候选查询里,补一轮(只补一个词,一次搜索+取词;bgm 词命中率最高,值得补)
         ctx?.bgmTitle?.takeIf { it.isNotBlank() }?.let { bgm ->
             val q = buildQueries(bgm, ctx?.bgmSinger.orEmpty(), null, null).firstOrNull() ?: return@let
-            val alreadyCovered = out.any { it.source == "网易云" && it.displayTitle.contains(bgm, ignoreCase = true) }
-            if (!alreadyCovered && out.count { it.source == "网易云" } < 4) {
-                val s = neteaseSearch(q).firstOrNull {
-                    durationSec <= 0 || kotlin.math.abs(it.duration / 1000 - durationSec) <= 15
-                }
-                if (s != null) {
-                    val lyric = neteaseLyric(s.id)
-                    if (lyric != null) {
-                        val lines = parseLrc(lyric.first)
-                        if (lines.isNotEmpty()) {
-                            val trans = lyric.second
-                            val merged = if (trans != null) mergeTranslation(lines, parseLrc(trans)) else lines
-                            out += LyricCandidate(
-                                source = "网易云",
-                                remoteId = s.id.toString(),
-                                displayTitle = listOf(s.name, s.artists?.joinToString(",") { it.name })
-                                    .filterNotNull().filter { it.isNotBlank() }.joinToString(" / ")
-                                    .ifBlank { q },
-                                lines = merged,
-                                durationDeltaSec = (s.duration / 1000 - durationSec),
-                            )
-                        }
+            val alreadyCovered = (neteaseStrict + qqStrict).any {
+                it.displayTitle.contains(bgm, ignoreCase = true)
+            }
+            if (!alreadyCovered) {
+                if (neteaseStrict.count { it.source == LyricSources.NETEASE } < 4) {
+                    val s = neteaseSearch(q).firstOrNull {
+                        durationMatches(it.duration / 1000 - durationSec, durationSec)
                     }
+                    if (s != null) neteaseCandidate(s, q, durationSec)?.let { neteaseStrict += it }
+                }
+                if (qqStrict.none { it.displayTitle.contains(bgm, ignoreCase = true) } &&
+                    qqStrict.count { it.source == LyricSources.QQ } < 3
+                ) {
+                    val song = qqSearch(q).firstOrNull {
+                        durationMatches(it.interval - durationSec, durationSec)
+                    }
+                    if (song != null) qqCandidate(song, q, durationSec)?.let { qqStrict += it }
                 }
             }
         }
         // B 站字幕:固定一个候选(若存在);它的查询需要 ctx(bgm 信息增强),放主流程尾部
-        ctx?.subtitleLines?.takeIf { it.isNotEmpty() }?.let {
-            out += LyricCandidate(
-                source = "B站字幕",
-                remoteId = "",
-                displayTitle = "视频字幕(可能含口播)",
-                lines = it,
-                durationDeltaSec = 0,
+        val bili = ctx?.subtitleLines?.takeIf { it.isNotEmpty() }?.let { lines ->
+            listOf(
+                LyricCandidate(
+                    source = LyricSources.BILI_SUBTITLE,
+                    remoteId = "",
+                    displayTitle = "视频字幕(可能含口播)",
+                    lines = lines,
+                    durationDeltaSec = 0,
+                ),
             )
+        }.orEmpty()
+        val bySource = mapOf(
+            LyricSources.NETEASE to neteaseStrict,
+            LyricSources.QQ to qqStrict,
+            LyricSources.LRCLIB to lrclib,
+            LyricSources.BILI_SUBTITLE to bili,
+        )
+        val out = mutableListOf<LyricCandidate>()
+        for (source in LyricSources.DEFAULT_ORDER) {
+            out += bySource[source].orEmpty()
         }
+        // 时长超容差候选:只附在抽屉末尾供用户自己挑,自动选源不会用
+        if (neteaseStrict.isEmpty()) netease.mismatch?.let { out += it }
+        if (qqStrict.isEmpty()) qq.mismatch?.let { out += it }
         out
         }
     }
@@ -240,15 +366,39 @@ class LyricRepository {
     /** 读缓存(换源弹窗应用后回读用);无缓存返回 null。 */
     fun fetchCached(bvid: String): List<LyricLine>? = cache[bvid]
 
+    /** 单个来源的候选收集结果:[strict] 在 ±15s 容差内,[mismatch] 是容差外最近的兜底候选。 */
+    private data class SourceCandidates(
+        val strict: List<LyricCandidate> = emptyList(),
+        val mismatch: LyricCandidate? = null,
+    )
+
+    /** 时长校验:视频是 MV/剪辑版时常与专辑版差十几秒,容差外视为不同版本。 */
+    private fun durationMatches(deltaSec: Long, durationSec: Long): Boolean =
+        durationSec <= 0 || kotlin.math.abs(deltaSec) <= 15L
+
     private fun loadBlocking(bvid: String, title: String, artist: String, durationSec: Long): List<LyricLine> {
         // 上下文只取一次:view(cid)+ player/v2(subtitles + bgm_info)
         val ctx = runCatching { biliContext(bvid) }.getOrNull()
+        val queries = buildQueries(title, artist, ctx?.bgmTitle, ctx?.bgmSinger)
+        // 固定顺序依次尝试:网易云→QQ音乐→lrclib→B站字幕
+        for (source in LyricSources.DEFAULT_ORDER) {
+            val lines = when (source) {
+                LyricSources.NETEASE -> neteaseLines(queries, durationSec)
+                LyricSources.QQ -> qqLines(queries.take(4), durationSec)
+                LyricSources.LRCLIB -> lrclibLines(queries.take(4), durationSec)
+                LyricSources.BILI_SUBTITLE -> ctx?.subtitleLines?.takeIf { it.isNotEmpty() }
+                else -> null
+            }
+            if (!lines.isNullOrEmpty()) return lines
+        }
+        return emptyList()
+    }
 
-        // 源 1:网易云,多候选(bgm/《》提取/清洗标题 × 歌手变体),带时长校验 —— 命中即真歌词
-        val candidates = buildQueries(title, artist, ctx?.bgmTitle, ctx?.bgmSinger)
-        for (q in candidates) {
+    /** 源:网易云,多候选(bgm/《》提取/清洗标题 × 歌手变体),带时长校验 —— 命中即真歌词。 */
+    private fun neteaseLines(queries: List<String>, durationSec: Long): List<LyricLine>? {
+        for (q in queries) {
             val song = neteaseSearch(q).firstOrNull { s ->
-                durationSec <= 0 || kotlin.math.abs(s.duration / 1000 - durationSec) <= 15
+                durationMatches(s.duration / 1000 - durationSec, durationSec)
             } ?: continue
             val (lrc, tlyric) = neteaseLyric(song.id) ?: continue
             val lines = parseLrc(lrc)
@@ -256,21 +406,27 @@ class LyricRepository {
             // 有翻译则按时间戳近似对齐合并(网易云 tlyric 时间轴常与原文错位)
             return if (tlyric != null) mergeTranslation(lines, parseLrc(tlyric)) else lines
         }
+        return null
+    }
 
-        // 源 2:lrclib(开源歌词库,列表响应直接带 syncedLyrics)—— 网易云没有的新歌/
-        // 独立音乐它常有(实测:李健《人间共鸣》2025 新歌网易云无,B 站字幕是口播,只有 lrclib 命中)
-        for (q in candidates.take(4)) {
+    /** 源:QQ 音乐(公开 musicu 接口,带翻译)—— 中文曲库补强。 */
+    private fun qqLines(queries: List<String>, durationSec: Long): List<LyricLine>? {
+        for (q in queries) {
+            val song = qqSearch(q).firstOrNull { s ->
+                durationMatches(s.interval - durationSec, durationSec)
+            } ?: continue
+            qqLyric(song)?.let { return it }
+        }
+        return null
+    }
+
+    /** 源:lrclib(开源歌词库,列表响应直接带 syncedLyrics)—— 前两家没有的新歌/独立音乐它常有。 */
+    private fun lrclibLines(queries: List<String>, durationSec: Long): List<LyricLine>? {
+        for (q in queries) {
             val lines = lrclibSearch(q, durationSec)
             if (lines.isNotEmpty()) return lines
         }
-
-        // 源 3:B 站字幕兜底 —— 翻唱/搬运两个第三方库都搜不到时才用(时间轴和视频对齐,
-        // 但口播视频会转出说话当歌词,故排在最后,见类注释)
-        ctx?.let { c ->
-            c.subtitleLines.takeIf { it.isNotEmpty() }?.let { return it }
-        }
-
-        return emptyList()
+        return null
     }
 
     // ---------- B 站上下文 ----------
@@ -374,12 +530,108 @@ class LyricRepository {
         }.getOrDefault(emptyList())
     }
 
+    // ---------- QQ 音乐 ----------
+
+    /**
+     * QQ 音乐搜索:用 `search_cp`(旧版接口,字段 songmid/songid/songname/interval/singer)。
+     * ⚠ `client_search_cp` 实测会偶发 HTTP 500,`search_cp` 稳定;`songname_hilight` 带
+     * HTML 高亮标签,一律用纯文本 `songname`。返回顺序即相关度,调用方再做时长校验。
+     */
+    private fun qqSearch(keyword: String, limit: Int = 5): List<QqSong> {
+        val url = "https://c.y.qq.com/soso/fcgi-bin/search_cp?" +
+            "format=json&p=1&n=$limit&t=0&aggr=1&cr=1&inCharset=utf8&outCharset=utf-8" +
+            "&w=${java.net.URLEncoder.encode(keyword, "UTF-8")}"
+        return runCatching {
+            val d = json.decodeFromString<QqSearchResponse>(
+                get(url, referer = "https://y.qq.com/", client = thirdPartyClient),
+            )
+            if (d.code != 0) emptyList()
+            else d.data?.song?.list.orEmpty().filter { it.songmid.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun qqCandidate(
+        song: QqSong,
+        fallbackTitle: String,
+        durationSec: Long,
+        mismatch: Boolean = false,
+    ): LyricCandidate? {
+        val lines = qqLyric(song) ?: return null
+        return LyricCandidate(
+            source = LyricSources.QQ,
+            remoteId = song.songmid,
+            displayTitle = listOf(song.songname, song.singer?.joinToString(",") { it.name })
+                .filterNotNull().filter { it.isNotBlank() }.joinToString(" / ")
+                .ifBlank { fallbackTitle },
+            lines = lines,
+            durationDeltaSec = (song.interval - durationSec),
+            durationMismatch = mismatch,
+        )
+    }
+
+    private fun neteaseCandidate(
+        song: NeteaseSong,
+        fallbackTitle: String,
+        durationSec: Long,
+        mismatch: Boolean = false,
+    ): LyricCandidate? {
+        val (lrc, tlyric) = neteaseLyric(song.id) ?: return null
+        val lines = parseLrc(lrc)
+        if (lines.isEmpty()) return null
+        val merged = if (tlyric != null) mergeTranslation(lines, parseLrc(tlyric)) else lines
+        return LyricCandidate(
+            source = LyricSources.NETEASE,
+            remoteId = song.id.toString(),
+            displayTitle = listOf(song.name, song.artists?.joinToString(",") { it.name })
+                .filterNotNull().filter { it.isNotBlank() }.joinToString(" / ")
+                .ifBlank { fallbackTitle },
+            lines = merged,
+            durationDeltaSec = (song.duration / 1000 - durationSec),
+            durationMismatch = mismatch,
+        )
+    }
+
+    /**
+     * QQ 音乐取词:musicu 公开接口(免登录 Cookie),`lyric`/`trans` 都是 base64(UTF-8),
+     * `trans` 无翻译行用 `//` 占位,解析后过滤。URL 端点 `fcg_query_lyric_new` 的 trans
+     * 实测为空,musicu 才稳定带翻译。
+     */
+    private fun qqLyric(song: QqSong): List<LyricLine>? = runCatching {
+        val body = json.encodeToString(
+            QqMusicuRequest(
+                comm = QqComm(ct = 24, cv = 0),
+                req = QqMusicuReqBody(
+                    module = "music.musichallSong.PlayLyricInfo",
+                    method = "GetPlayLyricInfo",
+                    param = QqReqParam(
+                        songMID = song.songmid,
+                        songID = song.songid,
+                        format = "json",
+                        qrc = 0,
+                        trans = 1,
+                    ),
+                ),
+            ),
+        )
+        val resp = json.decodeFromString<QqMusicuResponse>(
+            postJson("https://u.y.qq.com/cgi-bin/musicu.fcg", body, "https://y.qq.com/", thirdPartyClient),
+        )
+        val data = resp.req?.data ?: return@runCatching null
+        if (resp.req.code != 0 || data.crypt != 0 || data.lyric.isBlank()) return@runCatching null
+        val lines = parseQqLrc(String(Base64.getDecoder().decode(data.lyric), Charsets.UTF_8))
+        if (lines.isEmpty()) return@runCatching null
+        val trans = if (data.trans.isNotBlank()) {
+            parseQqLrc(String(Base64.getDecoder().decode(data.trans), Charsets.UTF_8))
+        } else emptyList()
+        if (trans.isNotEmpty()) mergeTranslation(lines, trans) else lines
+    }.getOrNull()
+
     // ---------- 手动搜索(换源弹窗「自己搜」) ----------
 
     /**
-     * 用户手动输入关键词搜歌词:网易云 + lrclib 两源并行。
+     * 用户手动输入关键词搜歌词:网易云 + QQ 音乐 + lrclib 三源并行。
      * 手动搜索**不硬卡 ±15s 时长**(用户可能就是在找剪辑版/不同版本的视频词),
-     * 只按 |偏差| 排序让最接近的排前;每源取前若干条,网易云逐条取词(轻请求)。
+     * 只按 |偏差| 排序让最接近的排前;每源取前若干条,网易云/QQ 逐条取词(轻请求)。
      */
     suspend fun searchCandidates(
         keyword: String,
@@ -395,7 +647,7 @@ class LyricRepository {
                     val trans = lyric.second
                     val merged = if (trans != null) mergeTranslation(lines, parseLrc(trans)) else lines
                     LyricCandidate(
-                        source = "网易云",
+                        source = LyricSources.NETEASE,
                         remoteId = s.id.toString(),
                         displayTitle = listOf(s.name, s.artists?.joinToString(",") { it.name })
                             .filterNotNull().filter { it.isNotBlank() }.joinToString(" / ")
@@ -407,6 +659,14 @@ class LyricRepository {
             }.awaitAll().filterNotNull()
                 .let { list -> if (durationSec > 0) list.filter { kotlin.math.abs(it.durationDeltaSec) <= 30 }.take(5) else list.take(5) }
         }
+        val qq = async {
+            qqSearch(keyword, limit = 6).map { s ->
+                async { qqCandidate(s, keyword, durationSec) }
+            }.awaitAll().filterNotNull()
+                .let { list ->
+                    if (durationSec > 0) list.filter { kotlin.math.abs(it.durationDeltaSec) <= 30 } else list
+                }.take(4)
+        }
         val lrc = async {
             lrclibTracks(keyword).filter { !it.syncedLyrics.isNullOrBlank() }
                 .let { list ->
@@ -415,7 +675,7 @@ class LyricRepository {
                 .take(3)
                 .map { t ->
                     LyricCandidate(
-                        source = "lrclib",
+                        source = LyricSources.LRCLIB,
                         remoteId = "",
                         displayTitle = t.trackName + " / " + t.artistName,
                         lines = parseLrc(t.syncedLyrics!!),
@@ -423,7 +683,7 @@ class LyricRepository {
                     )
                 }
         }
-        (netease.await() + lrc.await())
+        (netease.await() + qq.await() + lrc.await())
             .distinctBy { it.source + it.displayTitle }
             .sortedBy { kotlin.math.abs(it.durationDeltaSec) }
     } }
@@ -447,7 +707,7 @@ class LyricRepository {
     private fun lrclibSearch(keyword: String, durationSec: Long): List<LyricLine> {
         val hit = lrclibTracks(keyword).firstOrNull { t ->
             !t.syncedLyrics.isNullOrBlank() &&
-                (durationSec <= 0 || kotlin.math.abs(t.duration.toLong() - durationSec) <= 15)
+                durationMatches(t.duration.toLong() - durationSec, durationSec)
         } ?: return emptyList()
         return parseLrc(hit.syncedLyrics!!)
     }
@@ -481,6 +741,25 @@ class LyricRepository {
         }
     }
 
+    private fun postJson(
+        url: String,
+        body: String,
+        referer: String,
+        client: okhttp3.OkHttpClient,
+    ): String {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", BiliConstants.UA)
+            .header("Referer", referer)
+            .header("Content-Type", "application/json")
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+        client.newCall(request).execute().use {
+            if (!it.isSuccessful) throw IOException("HTTP ${it.code} $url")
+            return it.body?.string() ?: throw IOException("空响应")
+        }
+    }
+
     private companion object {
         // 网易云用独立 client:不带 B 站 Cookie/buvid,防凭据发给第三方域
         val thirdPartyClient = okhttp3.OkHttpClient.Builder()
@@ -503,9 +782,18 @@ class LyricRepository {
 /** 一行歌词:时间(毫秒)+ 文本 + 可选翻译行。 */
 data class LyricLine(val timeMs: Long, val text: String, val sub: String? = null)
 
+/** 歌词源(标签与 [LyricCandidate.source] 一致;选源固定按 [DEFAULT_ORDER])。 */
+object LyricSources {
+    const val NETEASE = "网易云"
+    const val QQ = "QQ音乐"
+    const val LRCLIB = "lrclib"
+    const val BILI_SUBTITLE = "B站字幕"
+    val DEFAULT_ORDER = listOf(NETEASE, QQ, LRCLIB, BILI_SUBTITLE)
+}
+
 /**
- * 换源候选:一个来自网易云/lrclib/B站字幕的完整歌词版本。
- * [lines] 在列候选时就取好(网易云取词快、lrclib 自带,避免选中后再等一次网络)。
+ * 换源候选:一个来自网易云/QQ音乐/lrclib/B站字幕的完整歌词版本。
+ * [lines] 在列候选时就取好(网易云/QQ 取词快、lrclib 自带,避免选中后再等一次网络)。
  */
 data class LyricCandidate(
     val source: String,
@@ -514,6 +802,8 @@ data class LyricCandidate(
     val lines: List<LyricLine>,
     /** 候选时长与当前视频时长的偏差(秒),0 表示对齐/未知。 */
     val durationDeltaSec: Long,
+    /** true = 超 ±15s 容差、只在换源抽屉末尾兜底展示的候选(自动选源不用)。 */
+    val durationMismatch: Boolean = false,
 )
 
 /**
@@ -533,6 +823,35 @@ internal fun mergeTranslation(main: List<LyricLine>, trans: List<LyricLine>): Li
     }
     return main.mapIndexed { i, line -> line.copy(sub = subs[i]) }
 }
+
+private val HTML_ENTITY = Regex("&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);")
+
+private fun codePointToText(code: Int): String? =
+    if (code in 0..0x10FFFF) String(Character.toChars(code)) else null
+
+/** QQ 音乐歌词/翻译会带 HTML 实体(如 `&#10;`/`&apos;`),解析前还原。 */
+internal fun unescapeHtmlEntities(text: String): String {
+    if ('&' !in text) return text
+    return HTML_ENTITY.replace(text) { m ->
+        val e = m.groupValues[1]
+        when {
+            e.startsWith("#x", ignoreCase = true) ->
+                e.substring(2).toIntOrNull(16)?.let(::codePointToText) ?: m.value
+            e.startsWith("#") ->
+                e.substring(1).toIntOrNull()?.let(::codePointToText) ?: m.value
+            e == "amp" -> "&"
+            e == "lt" -> "<"
+            e == "gt" -> ">"
+            e == "quot" -> "\""
+            e == "apos" -> "'"
+            else -> m.value
+        }
+    }
+}
+
+/** QQ 音乐 LRC:反转义 HTML 实体,并过滤翻译里表示「本行无翻译」的 `//` 占位行。 */
+internal fun parseQqLrc(raw: String): List<LyricLine> =
+    parseLrc(unescapeHtmlEntities(raw)).filterNot { it.text == "//" }
 
 /**
  * LRC 解析:"[mm:ss.xx]文本",支持一行多时间标签;

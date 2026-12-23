@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -133,7 +134,9 @@ private fun RowScope.TabItem(
         Icon(
             if (selected) tab.filled else tab.outlined,
             contentDescription = tab.label,
-            modifier = Modifier.size(tab.iconSize),
+            // 与迷你条熔接后下圆角 + 导航栏留白让图标视觉重心偏低(用户反馈),
+            // 胶囊高度不变,图标本身上移 3dp 修正
+            modifier = Modifier.size(tab.iconSize).offset(y = (-3).dp),
             tint = if (selected) MaterialTheme.colorScheme.primary
             else MaterialTheme.colorScheme.onSurfaceVariant,
         )

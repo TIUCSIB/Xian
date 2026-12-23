@@ -469,10 +469,12 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             // 迷你条与 tab 栏熔接为一个圆角容器:迷你条出上圆角、tab 出下圆角,
-            // 中缝零间距贴合;二者单独出现时各自保持全圆角。播放页两者都隐藏 ——
-            // showPlayerSheet 必须参与判断,否则面板从底部上滑时底栏/迷你条仍在其下沿可见并抢触摸。
-            val showMini = state.player.currentMediaId != null && !showPlayerSheet
-            val showTabs = currentTab != null && !showPlayerSheet
+            // 中缝零间距贴合;二者单独出现时各自保持全圆角。
+            // 播放面板打开时不隐藏底栏:面板是不透明全屏覆盖层(根节点 clickable 消费点击),
+            // 底栏被它盖住即可;若在此瞬间移除 bottomBar,Scaffold 内容区会突然变高、
+            // 首页滚筒弧心下移、焦点行跳变,面板上滑时后面会看到滚筒抖一下(用户反馈)。
+            val showMini = state.player.currentMediaId != null
+            val showTabs = currentTab != null
             Column {
                 if (showMini) {
                     MiniPlayerBar(
@@ -484,8 +486,10 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                         else RoundedCornerShape(50),
                         outerPadding = if (showTabs) PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp)
                         else PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                        // 播放键环形进度:定时向控制器同步读位置
+                        // 播放键环形进度:定时向控制器同步读位置。
+                        // 被播放面板盖住时停掉旋转/轮询(底栏仍保留占位,见上面 showMini 注释)
                         positionProvider = viewModel::currentPosition,
+                        active = !showPlayerSheet,
                     )
                 }
                 if (showTabs) {
@@ -500,8 +504,8 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                         },
                         shape = if (showMini) RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp)
                         else RoundedCornerShape(26.dp),
-                        outerPadding = if (showMini) PaddingValues(start = 16.dp, end = 16.dp, bottom = 8.dp)
-                        else PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        outerPadding = if (showMini) PaddingValues(start = 16.dp, end = 16.dp, bottom = 12.dp)
+                        else PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 14.dp),
                     )
                 }
             }
@@ -675,9 +679,7 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                         historyLimit = appSettings.historyLimit,
                         onHistoryChange = { app.settingsStore.setHistoryLimit(it) },
                         playbackSpeed = speedSettings.playbackSpeed,
-                        onSpeedChange = { speed ->
-                            app.settingsStore.setPlaybackSpeed(speed) { viewModel.setPlaybackSpeed(it) }
-                        },
+                        onSpeedChange = { speed -> app.settingsStore.setPlaybackSpeed(speed) },
                         crossfadeMs = speedSettings.crossfadeMs,
                         onCrossfadeChange = { app.settingsStore.setCrossfadeMs(it) },
                         sleepMinutesLeft = sleepMinutesLeft,
@@ -690,6 +692,8 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                                 app.settingsStore.setDanmakuMode(mode)
                             }
                         },
+                        mvEnabled = appSettings.mvEnabled,
+                        onMvEnabledChange = { enabled -> app.settingsStore.setMvEnabled(enabled) },
                         downloadConcurrency = appSettings.downloadConcurrency,
                         onDownloadConcurrencyChange = { app.settingsStore.setDownloadConcurrency(it) },
                         onBack = { navController.popBackStack() },
@@ -855,11 +859,14 @@ fun AvSongApp(navController: NavHostController, viewModel: MainViewModel) {
                     danmakuMode = danmakuSettings.danmakuMode,
                     positionProvider = viewModel::currentPosition,
                     onLyricReplaced = { lines -> viewModel.replaceLyric(state.player.currentMediaId ?: "", lines) },
-                    onAdjustLyric = viewModel::adjustLyricOffset,
+                    onSetLyricOffset = viewModel::setLyricOffset,
                     lyricRepository = viewModel.lyricRepository,
                     getCsrf = { authState.biliJct },
                     onSimilarSongs = if (state.player.currentMediaId != null) viewModel::playRelated else null,
+                    mvEnabled = appSettings.mvEnabled,
                     onToggleVideo = if (state.player.currentMediaId != null) viewModel::toggleVideo else null,
+                    playbackSpeed = appSettings.playbackSpeed,
+                    onSpeedChange = { speed -> app.settingsStore.setPlaybackSpeed(speed) },
                     onVideoSurfaceChanged = { surface -> app.playerController.setVideoSurface(surface) },
                     // 播放页爱心的本地歌单区:快照直接用当前播放曲的 PlayerState 字段拼
                     localPlaylists = appLocalPlaylists,

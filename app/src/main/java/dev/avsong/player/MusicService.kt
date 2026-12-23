@@ -159,6 +159,7 @@ class MusicService : MediaSessionService() {
 
         exoPlayer.addListener(persistenceListener)
         exoPlayer.addListener(crossfadeListener)
+        exoPlayer.addListener(videoCleanupListener)
         exoPlayer.addListener(errorListener)
         registerNetworkRetry()
         observeCrossfadeSetting()
@@ -194,6 +195,7 @@ class MusicService : MediaSessionService() {
         }
         player?.removeListener(persistenceListener)
         player?.removeListener(crossfadeListener)
+        player?.removeListener(videoCleanupListener)
         player?.removeListener(errorListener)
         errorSkipJob?.cancel()
         networkCallback?.let { cb ->
@@ -224,7 +226,10 @@ class MusicService : MediaSessionService() {
                 // 读盘期间用户可能已经点歌:有队列就别用旧快照覆盖用户操作。
                 if (destroyed || exoPlayer.mediaItemCount > 0) return@withContext
                 val items = snapshot.items.map { it.toMediaItem() }
-                exoPlayer.setMediaItems(items, snapshot.startIndex.coerceIn(0, items.size - 1), snapshot.positionMs)
+                val startIndex = snapshot.startIndex.coerceIn(0, items.size - 1)
+                // 恢复的当前曲若是 MV,登记为期望 MV 态,别被「非当前项清理/非预期 MV 回退」误清
+                expectedVideoMediaId = items.getOrNull(startIndex)?.takeIf { isVideoItem(it) }?.mediaId
+                exoPlayer.setMediaItems(items, startIndex, snapshot.positionMs)
                 exoPlayer.shuffleModeEnabled = snapshot.shuffle
                 exoPlayer.repeatMode = snapshot.repeatMode
                 exoPlayer.prepare()
@@ -418,6 +423,13 @@ class MusicService : MediaSessionService() {
                 PlaybackNotices.emit("网络未连接,恢复后自动继续")
                 return
             }
+            // MV 态播放失败(视频取流/解码失败):不能按普通坏稿跳下一首,
+            // 原位切回纯音频继续当前曲(用户要求 MV 加载失败自动回退)。
+            if (isVideoItem(item)) {
+                errorSkipJob?.cancel()
+                fadeScope.launch { fallbackVideoToAudio() }
+                return
+            }
             if (p.mediaItemCount <= 1 || !p.hasNextMediaItem()) {
                 // 没有下一首可跳:保留 UI 的「重试」Snackbar 负责反馈,这里不重复提示
                 return
@@ -588,6 +600,64 @@ class MusicService : MediaSessionService() {
      * remove 瞬间 ExoPlayer 自动前移播下一首(1~2s),插回后按 bvid 找回并 seek 回原进度续播。
      * 返回是否切到了 MV。
      */
+    /**
+     * MV 只作用于当前播放:切换/跳播到别的曲目时,把旧队列项恢复成纯音频项。
+     * 否则 toggle 时原地改写的那条 MediaItem 会一直带 is_video=true / bili-mv://,
+     * 切走再切回来又会自动变成 MV 画面(用户报的 bug)。
+     * ⚠ 只改非当前项(当前项由 toggle/fallback 自己重建),避免影响正在播放的源。
+     */
+    // MV 操作(remove+add)期间自己的 transition 不触发清理/回退;显式开启的 MV 曲目 id
+    @Volatile private var mutatingVideoItem = false
+    private var expectedVideoMediaId: String? = null
+
+    private val videoCleanupListener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (mutatingVideoItem) return
+            val p = player ?: return
+            val keepId = mediaItem?.mediaId
+            val expected = expectedVideoMediaId
+            if (keepId != expected) expectedVideoMediaId = null
+            clearStaleVideoItems(keepMediaId = keepId)
+            // 兜底:切进一首当前项仍带 is_video 但并未显式开启 MV 的歌(可能来自缓存 MediaSource),
+            // 原位重建为纯音频(否则「切走再切回还是 MV」在播放态偶发复现)。
+            if (keepId != null && keepId != expected && isVideoItem(p.currentMediaItem)) {
+                fadeScope.launch { fallbackVideoToAudio(notice = null) }
+            }
+        }
+    }
+
+    private fun clearStaleVideoItems(keepMediaId: String?) {
+        val p = player ?: return
+        for (i in 0 until p.mediaItemCount) {
+            val item = p.getMediaItemAt(i)
+            if (!isVideoItem(item)) continue
+            if (item.mediaId == keepMediaId) continue
+            val bvid = item.localConfiguration?.uri?.host ?: item.mediaId ?: continue
+            val audioItem = item.buildUpon()
+                .setUri("bili://$bvid")
+                .setMediaMetadata(
+                    item.mediaMetadata.buildUpon().setExtras(
+                        android.os.Bundle().apply {
+                            putBoolean(EXTRA_IS_VIDEO, false)
+                            item.mediaMetadata.extras?.getLong(dev.avsong.ui.META_DURATION_SEC, 0L)
+                                ?.takeIf { it > 0 }
+                                ?.let { putLong(dev.avsong.ui.META_DURATION_SEC, it) }
+                        },
+                    ).build(),
+                )
+                .build()
+            p.replaceMediaItem(i, audioItem)
+        }
+    }
+
+    /** MV 事实源是 metadata.extras 的 is_video 标记,**不是 uri**(见 toggleVideoSource 注释);
+     * scheme 只作旧 item 的兜底。 */
+    private fun isVideoItem(item: MediaItem?): Boolean {
+        val cur = item ?: return false
+        return cur.mediaMetadata.extras?.getBoolean(EXTRA_IS_VIDEO) == true ||
+            BiliDataSources.MV_SCHEME.equals(cur.localConfiguration?.uri?.scheme ?: "", ignoreCase = true)
+    }
+
     private fun toggleVideoSource(): Boolean {
         val p = player ?: return false
         val cur = p.currentMediaItem ?: return false
@@ -597,11 +667,10 @@ class MusicService : MediaSessionService() {
         // biliMediaSourceFactory 对 MV 曲返回 MergingMediaSource,其 getMediaItem() 是第一个
         // 子源(音频轨)的 item —— 播放列表里的 uri 恒为 bili://(实测);只按 scheme 判断会
         // 永远 toVideo=true,表现为「只能开、关不掉」。scheme 只作旧 item 的兜底。
-        val isVideoNow = cur.mediaMetadata.extras?.getBoolean(EXTRA_IS_VIDEO) == true ||
-            BiliDataSources.MV_SCHEME.equals(curUri.scheme ?: "", ignoreCase = true)
-        val toVideo = !isVideoNow
+        val toVideo = !isVideoItem(cur)
         val resumeMs = p.currentPosition.coerceAtLeast(0)
-        val wasPlaying = p.isPlaying
+        // 用 playWhenReady 而非 isPlaying:MV 缓冲/加载中 isPlaying=false,但用户意图仍是播放
+        val wasPlaying = p.playWhenReady
 
         // MV 态写进 extras:MediaMetadata 跨 binder 可读,controller 侧可据此画勾选态
         val newItem = cur.buildUpon()
@@ -619,17 +688,67 @@ class MusicService : MediaSessionService() {
             .build()
 
         val oldIndex = p.currentMediaItemIndex
-        // 暂停再动:避免 remove 瞬间真的把下一首播起来(闪播)
-        p.pause()
-        p.removeMediaItem(oldIndex)
-        p.addMediaItem(oldIndex, newItem)
-        // 按 mediaId(bvid)找回新位置:shuffle order 变化后 index 不可信
-        val newIndex = (0 until p.mediaItemCount).firstOrNull { p.getMediaItemAt(it).mediaId == bvid } ?: -1
-        if (newIndex >= 0) {
-            p.seekTo(newIndex, resumeMs)
+        expectedVideoMediaId = if (toVideo) bvid else null
+        mutatingVideoItem = true
+        try {
+            // 暂停再动:避免 remove 瞬间真的把下一首播起来(闪播)
+            p.pause()
+            p.removeMediaItem(oldIndex)
+            p.addMediaItem(oldIndex, newItem)
+            // 按 mediaId(bvid)找回新位置:shuffle order 变化后 index 不可信
+            val newIndex = (0 until p.mediaItemCount).firstOrNull { p.getMediaItemAt(it).mediaId == bvid } ?: -1
+            if (newIndex >= 0) {
+                p.seekTo(newIndex, resumeMs)
+            }
+            if (wasPlaying) p.play()
+        } finally {
+            mutatingVideoItem = false
         }
-        if (wasPlaying) p.play()
         return toVideo
+    }
+
+    /**
+     * MV 播放失败回退:把当前项原位换回 `bili://`(纯音频),保留进度与播放意图。
+     * 不跳下一首(普通错误自愈走 errorListener 的自动跳过,MV 错误在进入该分支前拦截)。
+     */
+    private fun fallbackVideoToAudio(notice: String? = "MV 加载失败,已切回音频") {
+        val p = player ?: return
+        if (mutatingVideoItem) return
+        val cur = p.currentMediaItem ?: return
+        if (!isVideoItem(cur)) return
+        val bvid = cur.localConfiguration?.uri?.host ?: cur.mediaId ?: return
+        val resumeMs = p.currentPosition.coerceAtLeast(0)
+        val shouldPlay = p.playWhenReady
+
+        val newItem = cur.buildUpon()
+            .setUri("bili://$bvid")
+            .setMediaMetadata(
+                cur.mediaMetadata.buildUpon().setExtras(
+                    android.os.Bundle().apply {
+                        putBoolean(EXTRA_IS_VIDEO, false)
+                        cur.mediaMetadata.extras?.getLong(dev.avsong.ui.META_DURATION_SEC, 0L)
+                            ?.takeIf { it > 0 }
+                            ?.let { putLong(dev.avsong.ui.META_DURATION_SEC, it) }
+                    },
+                ).build(),
+            )
+            .build()
+
+        val oldIndex = p.currentMediaItemIndex
+        expectedVideoMediaId = null
+        mutatingVideoItem = true
+        try {
+            p.pause()
+            p.removeMediaItem(oldIndex)
+            p.addMediaItem(oldIndex, newItem)
+            val newIndex = (0 until p.mediaItemCount).firstOrNull { p.getMediaItemAt(it).mediaId == bvid } ?: -1
+            if (newIndex >= 0) p.seekTo(newIndex, resumeMs)
+            p.prepare()
+            if (shouldPlay) p.play()
+        } finally {
+            mutatingVideoItem = false
+        }
+        notice?.let { PlaybackNotices.emit(it) }
     }
 
     /**

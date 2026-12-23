@@ -53,6 +53,7 @@ import dev.avsong.player.PlayerState
  *
  * [shape]/[outerPadding] 供与 AppBottomBar 熔接:与 tab 同屏时调用方传上圆角形状 +
  * 底边距 0,两者拼成一个「上圆下圆」的整块;单独悬浮时保持默认全圆胶囊。
+ * [active] = false 时(被播放面板完全盖住)停掉旋转/进度轮询,避免不可见动画空耗帧。
  */
 @Composable
 fun MiniPlayerBar(
@@ -64,6 +65,7 @@ fun MiniPlayerBar(
     outerPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
     /** 同步采样播放位置:环形进度靠它定时读数(PlayerState 只在事件时推送,不含连续进度)。 */
     positionProvider: () -> Long = { 0L },
+    active: Boolean = true,
 ) {
     Row(
         modifier = Modifier
@@ -76,7 +78,7 @@ fun MiniPlayerBar(
         // 黄色圆钮:封面缩略图,点击展开全屏播放页。
         // 播放中匀速旋转(唱片感,6s/圈):Animatable 循环被取消即停在当前角度,
         // 续播从当前角度接着转,暂停不会跳回 0 点;无封面时是播放图标,不转。
-        val spinning = state.isPlaying && state.artworkUri != null
+        val spinning = active && state.isPlaying && state.artworkUri != null
         val rotation = remember { Animatable(0f) }
         LaunchedEffect(spinning) {
             if (!spinning) return@LaunchedEffect
@@ -137,7 +139,8 @@ fun MiniPlayerBar(
         // 播放键外圈加环形进度:不进播放页也能看到播到哪了(进度只在播放中轮询)。
         val durationMs = state.durationMs
         var positionMs by remember { mutableLongStateOf(0L) }
-        LaunchedEffect(state.currentMediaId, state.isPlaying, durationMs) {
+        LaunchedEffect(state.currentMediaId, state.isPlaying, durationMs, active) {
+            if (!active) return@LaunchedEffect
             while (true) {
                 positionMs = positionProvider()
                 if (!state.isPlaying) break
